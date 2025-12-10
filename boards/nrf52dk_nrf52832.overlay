@@ -1,0 +1,12 @@
+/ {
+	 chosen {
+		 nordic,nus-uart = &uart0;
+	 };
+};
+
+&uart0 {
+    current-speed = <115200>;
+    // current-speed = <230400>;
+    // current-speed = <460800>;
+    // current-speed = <921600>;
+};
