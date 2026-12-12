@@ -16,7 +16,9 @@ import os
 import subprocess
 import re
 from datetime import datetime
-from enum import Enum
+
+import ruuvi_ble_nus_uart as uart
+from ruuvi_ble_nus_uart import DataParser
 
 description = """
 This script is designed to download raw log records from RuuviAir.
@@ -91,9 +93,6 @@ def check_environment():
         except subprocess.CalledProcessError as e:
             error("'pip install' execution failed.")
             sys.exit(e.returncode)
-
-check_environment()
-import serial
 
 parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
 
@@ -218,22 +217,10 @@ def parse_arguments():
 
     return arguments
 
+
 def wait_cmd_response(ser, timeout=3):
-    start_time = time.monotonic()
-    try:
-        while time.monotonic() - start_time < timeout:
-            line = ser.readline().decode('ascii', errors='ignore').strip()
-            if not line:
-                continue
-            logger.debug(f'Read from serial: {line}')
-            if line == "! OK":
-                return True
-            if line.startswith("! ERROR"):
-                return False
-        return False
-    except Exception as e:
-        logger.error(f'Error reading from serial port: {e}')
-        raise
+    return uart.wait_cmd_response(ser, timeout, logger.debug)
+
 
 def send_reboot_cmd_and_wait(ser):
     reboot_timeout = 3
@@ -294,131 +281,9 @@ def disconnect_device(ser):
     logger.info(f'Disconnected from device')
     return True
 
-class DataParser(object):
-    class ParsingState(Enum):
-        INITIAL = 0
-        WAITING_FOR_START = 1
-        WAITING_FOR_LEN = 2
-        WAITING_FOR_DATA = 3
-        WAITING_FOR_CHECKSUM = 4
-        WAITING_FOR_END_CR = 5
-        WAITING_FOR_END_LF = 6
-        DONE = 7
-
-    def __init__(self):
-        self.parsing_state: DataParser.ParsingState = self.ParsingState.WAITING_FOR_START
-        self.data: bytearray = bytearray()
-        self.data_len: int = 0
-
-    def handle_byte(self, byte):
-        logger.trace(f'DataParser: handle byte: {byte:02x}')
-        self.data.append(byte)
-        while not self._parse_data():
-            start_idx = self.data.find(b'$')
-            if start_idx > 0:
-                logger.error(f'DataParser: Drop first bytes: {self.data[0:start_idx].hex()}')
-                self.data = self.data[start_idx:]
-            else:
-                logger.error(f'DataParser: Drop first bytes: {self.data.hex()}')
-                self.data.clear()
-            self._set_state(self.ParsingState.INITIAL)
-        if self.parsing_state == self.ParsingState.DONE:
-            return True
-        return False
-
-    def handle_timeout(self):
-        if len(self.data) > 0:
-            logger.warning(f'DataParser: Timeout: Drop accumulated data: {self.data.hex()}')
-            self.data.clear()
-        self._set_state_initial()
-
-    def _set_state(self, state: ParsingState):
-        if self.parsing_state != state:
-            logger.trace(f'DataParser: {self.parsing_state} -> {state}')
-        self.parsing_state = state
-
-    def _set_state_initial(self):
-        if self.parsing_state != self.ParsingState.INITIAL:
-            logger.trace(f'DataParser: {self.parsing_state} -> INITIAL')
-        if len(self.data) > 0:
-            logger.warning(f'DataParser: Drop accumulated data: {self.data.hex()}')
-        self._set_state(self.ParsingState.WAITING_FOR_START)
-
-    def _parse_data(self) -> bool:
-        if self.parsing_state == self.ParsingState.INITIAL:
-            if len(self.data) == 0:
-                return True
-            self._set_state(self.ParsingState.WAITING_FOR_START)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_START:
-            if len(self.data) < 1:
-                return True
-            if self.data[0] != b'$'[0]:
-                return False
-            self._set_state(self.ParsingState.WAITING_FOR_LEN)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_LEN:
-            if len(self.data) < 2:
-                return True
-            self.data_len = self.data[1]
-            self._set_state(self.ParsingState.WAITING_FOR_DATA)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_DATA:
-            if len(self.data) < 2 + self.data_len:
-                logger.trace(f"DataParser: data len: {len(self.data)}, expected len: {2 + self.data_len}")
-                return True
-            logger.trace(f'DataParser: data len: {len(self.data)}')
-            self._set_state(self.ParsingState.WAITING_FOR_CHECKSUM)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_CHECKSUM:
-            if len(self.data) < 2 + self.data_len + 1:
-                return True
-            checksum = self.data[2 + self.data_len]
-            calculated_checksum = 0
-            for b in self.data[2 + self.data_len: 3 + self.data_len]:
-                calculated_checksum += b
-            calculated_checksum = calculated_checksum & 0xFF
-            if calculated_checksum != checksum:
-                return False
-            self._set_state(self.ParsingState.WAITING_FOR_END_CR)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_END_CR:
-            if len(self.data) < 2 + self.data_len + 2:
-                return True
-            if self.data[3 + self.data_len] != b'\r'[0]:
-                return False
-            self._set_state(self.ParsingState.WAITING_FOR_END_LF)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_END_LF:
-            if len(self.data) < 2 + self.data_len + 3:
-                return True
-            if self.data[4 + self.data_len] != b'\n'[0]:
-                return False
-            self._set_state(self.ParsingState.DONE)
-        return True
-
-    def get_received_data(self):
-        assert self.parsing_state == self.ParsingState.DONE
-        data = self.data[2:2 + self.data_len]
-        logger.debug(f'DataParser: Received data: {self.data.hex()}')
-        self.data.clear()
-        self._set_state_initial()
-        return data
-
 
 def wait_binary_data(ser, fd_raw=None, timeout=2) -> bytearray | None:
-    ser.timeout = 0.5
-    data_parser = DataParser()
-    buf = bytearray()
-    start_time = time.monotonic()
-    while (time.monotonic() - start_time) < timeout:
-        byte = ser.read(size=1)
-        if byte is None or len(byte) == 0:
-            data_parser.handle_timeout()
-            if fd_raw is not None and len(buf) > 0:
-                fd_raw.write(buf)
-                fd_raw.write(b'\n')
-            continue
-        buf.extend(byte)
-        if data_parser.handle_byte(byte[0]):
-            if fd_raw is not None:
-                fd_raw.write(buf)
-            return data_parser.get_received_data()
-    return None
+    return uart.wait_binary_data(ser, timeout, logger.logger, fd_raw, level=logging.DEBUG)
 
 
 def write_cmd(ser, cmd):
@@ -440,7 +305,7 @@ def read_raw_log(ser):
             try:
                 while True:
                     data = wait_binary_data(ser, f_raw)
-                    if not data:
+                    if data is None:
                         logger.error("Timeout waiting for binary data")
                         return
                     try:
@@ -475,4 +340,7 @@ def main():
 
 
 if __name__ == "__main__":
+    check_environment()
+    import serial
+
     main()
