@@ -141,7 +141,8 @@ def parse_arguments():
                         action="store_true",
                         required=False,
                         default=False,
-                        help='Store raw values to csv file')
+                        help='Store raw values in the CSV, including Ruuvi Air unavailable codes '
+                             'that otherwise appear as empty fields')
     parser.add_argument('--utc',
                         action="store_true",
                         required=False,
@@ -348,7 +349,7 @@ class HistRecordAirQ(object):
         self.data_fmt = int.from_bytes(self.data[4:5], byteorder='big')
         if self.data_fmt != 0xE1:
             raise ValueError(f"Invalid data format: {self.data_fmt:02x} != 0xE1")
-        self.temperature = int.from_bytes(self.data[5:7], byteorder='big')
+        self.temperature = int.from_bytes(self.data[5:7], byteorder='big', signed=True)
         self.humidity = int.from_bytes(self.data[7:9], byteorder='big')
         self.pressure = int.from_bytes(self.data[9:11], byteorder='big')
         self.pm1p0 = int.from_bytes(self.data[11:13], byteorder='big')
@@ -381,6 +382,36 @@ class HistRecordAirQ(object):
         self.sound_dba_inst += 1 if (self.flags & 0x08) != 0 else 0
         self.flags &= 0x07
 
+    def csv_values(self, store_raw: bool):
+        def value(raw, invalid, *, scale=1, offset=0):
+            if store_raw:
+                return raw
+            if raw == invalid:
+                return None
+            # Humidity has the finest E1 resolution at 0.0025 %.
+            return round(raw * scale + offset, 4)
+
+        # Preserve the original unsigned code for unavailable temperature in --raw.
+        temperature = 0x8000 if self.temperature == -0x8000 else self.temperature
+        return [
+            value(temperature, 0x8000, scale=0.005),
+            value(self.humidity, 0xFFFF, scale=0.0025),
+            value(self.pressure, 0xFFFF, offset=50000),
+            value(self.pm1p0, 0xFFFF, scale=0.1),
+            value(self.pm2p5, 0xFFFF, scale=0.1),
+            value(self.pm4p0, 0xFFFF, scale=0.1),
+            value(self.pm10p0, 0xFFFF, scale=0.1),
+            value(self.co2, 0xFFFF),
+            value(self.voc, 0x1FF),
+            value(self.nox, 0x1FF),
+            value(self.luminosity, 0xFFFFFF, scale=0.01),
+            value(self.sound_dba_inst, 0x1FF, scale=0.2, offset=18),
+            value(self.sound_dba_avg, 0x1FF, scale=0.2, offset=18),
+            value(self.sound_dba_peak, 0x1FF, scale=0.2, offset=18),
+            value(self.seq_num, 0xFFFFFF),
+            self.flags,
+        ]
+
     def __str__(self):
         return f"timestamp: {self.timestamp}, " \
                f"temp: {self.temperature}, " \
@@ -408,12 +439,12 @@ class HistRecordAirQ(object):
 
 
 class HistRecordEnv(object):
-    def __init__(self, data: bytearray):
+    def __init__(self, data: bytearray, *, signed: bool = False):
         if len(data) != 8:
             raise ValueError(f"Invalid data length: {len(data)} != 8")
         self.data = data
         self.timestamp = int.from_bytes(self.data[0:4], byteorder='big')
-        self.raw_value = int.from_bytes(self.data[4:8], byteorder='big')
+        self.raw_value = int.from_bytes(self.data[4:8], byteorder='big', signed=signed)
 
     def __str__(self):
         return f"timestamp: {self.timestamp}, raw_value: {self.raw_value}"
@@ -427,7 +458,7 @@ class HistRecordEnv(object):
 
 class HistRecordEnvTemp(HistRecordEnv):
     def __init__(self, data):
-        super().__init__(data)
+        super().__init__(data, signed=True)
         self.value = self.raw_value / 100.0
 
     def __str__(self):
@@ -676,30 +707,7 @@ def read_hist_data_airq(ser, req, flag_multi, cur_time, time_start, store_raw=Fa
             dt = datetime.fromtimestamp(record.timestamp, timezone.utc)
         else:
             dt = datetime.fromtimestamp(record.timestamp)
-        if store_raw:
-            csv_list.append(
-                [record.timestamp, dt, record.temperature, record.humidity, record.pressure, record.pm1p0, record.pm2p5,
-                 record.pm4p0, record.pm10p0, record.co2, record.voc, record.nox, record.luminosity,
-                 record.sound_dba_inst, record.sound_dba_avg, record.sound_dba_peak, record.seq_num, record.flags])
-        else:
-            csv_list.append(
-                [record.timestamp, dt,
-                 round(record.temperature * 0.005, 3),
-                 round(record.humidity * 0.0025, 4),
-                 record.pressure + 50000,
-                 round(record.pm1p0 * 0.1, 1),
-                 round(record.pm2p5 * 0.1, 1),
-                 round(record.pm4p0 * 0.1, 1),
-                 round(record.pm10p0 * 0.1, 1),
-                 record.co2,
-                 record.voc,
-                 record.nox,
-                 round(record.luminosity * 0.01, 2),
-                 round(record.sound_dba_inst * 0.2, 1),
-                 round(record.sound_dba_avg * 0.2, 1),
-                 round(record.sound_dba_peak * 0.2, 1),
-                 record.seq_num,
-                 record.flags])
+        csv_list.append([record.timestamp, dt, *record.csv_values(store_raw)])
     csv_file_name = f'{cur_time_str}_hist.csv'
     logger.info(f'Save data to CSV file: {csv_file_name}')
     with open(csv_file_name, 'w', newline='') as f:
