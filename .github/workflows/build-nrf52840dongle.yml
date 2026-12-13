@@ -204,7 +204,13 @@ jobs:
             echo "::error::Missing or empty firmware file $FIRMWARE_PATH"
             exit 1
           fi
-          unzip -tq "$FIRMWARE_PATH" manifest.json '*.bin' '*.dat'
+          unzip -tq "$FIRMWARE_PATH"
+          for member in manifest.json zephyr.bin zephyr.dat; do
+            if ! unzip -Z1 "$FIRMWARE_PATH" "$member" > /dev/null; then
+              echo "::error::Missing DFU archive entry $member"
+              exit 1
+            fi
+          done
 
       - name: Upload artifacts for nRF52840-Dongle
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
