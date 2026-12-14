@@ -315,8 +315,8 @@ def _connection_status(data) -> Optional[bool]:
 def wait_for_connection_data(ser, timeout, log_reply):
     """Wait for text or binary input without consuming the first frame."""
     parser = _parser_for(ser)
-    # Frames can precede the ACK, and the ACK read can include trailing data.
-    if parser.frames and not parser.data.strip():
+    # A frame queued before the ACK arrived before any trailing disconnect.
+    if parser.frames:
         return True
 
     deadline = time.monotonic() + timeout

@@ -433,6 +433,18 @@ class TestSerialCommands(unittest.TestCase):
                     port.write.assert_called_once_with(f'c {MAC}\r\n'.encode())
                     self.assertIsNone(port._ruuvi_parser)
 
+    def test_disconnect_after_first_frame_preserves_queued_data(self):
+        first = frame(b'first')
+        disconnected = b'# DISCONNECTED\r\n'
+        for reader in (hist, raw_log):
+            for replies in ([first + OK + disconnected], [first, OK + disconnected],
+                            [OK + first + disconnected], [OK, first + disconnected]):
+                with self.subTest(reader=reader.__name__, replies=replies):
+                    port = serial_port(replies=replies)
+                    self.assertTrue(reader.connect_device(port, MAC))
+                    self.assertEqual(reader.wait_binary_data(port), b'first')
+                    port.read.assert_not_called()
+
     def test_disconnect_text_inside_first_frame_is_connection_data(self):
         payload = b'# DISCONNECTED\r\n'
         for replies in ([OK, frame(payload)], [OK + frame(payload)]):
