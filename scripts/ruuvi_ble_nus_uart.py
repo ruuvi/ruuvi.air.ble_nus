@@ -85,6 +85,7 @@ class DataParser:
         self.early_bytes = bytearray()
         self.discarded = 0
         self._binary_remaining = 0
+        self._needs_boundary = False
         # Offsets refer to early_bytes, which keeps tentative text in wire order.
         self._recovery_window = range(0)
         self._pending_lines = []
@@ -174,11 +175,22 @@ class DataParser:
         return line
 
     def _possible_reply(self, line):
+        # An impossible length gives no hint where the payload ends. A
+        # timeout alone cannot turn text inside that payload into a reply.
+        if self._needs_boundary:
+            if not self._has_binary_trailer():
+                return False
+            self._needs_boundary = False
         # A truncated frame can overlap a real reply, but a line wholly
         # inside it belongs to the binary capture.
         if self._binary_remaining and (len(line) < self._binary_remaining or line.startswith(b'# ')):
             return False
         return line.endswith(b'\r\n') and b'$' not in line and b'! ' not in line[1:]
+
+    def _has_binary_trailer(self):
+        packet = self.early_bytes[self._recovery_window.start:]
+        return (len(packet) >= FRAME_OVERHEAD and packet.endswith(b'\r\n')
+                and (sum(packet[2:-3]) & 0xFF) == packet[-3])
 
     def _consume_binary(self, expired, *, capture):
         # A valid payload can itself contain '$', CR/LF or even a whole frame.
@@ -189,6 +201,7 @@ class DataParser:
             return False
         if size:
             self.frames.append(data[:size])
+            self._needs_boundary = False
             consumed = size
         else:
             # Unframed trailing bytes disprove a tentative command boundary.
@@ -231,6 +244,9 @@ class DataParser:
         if len(data) < 2:
             return None
         if not 1 <= data[1] <= MAX_PAYLOAD:
+            # A dollar sign inside a known binary span is payload. The
+            # outer frame already supplies the end of that span.
+            self._needs_boundary = not self._binary_remaining
             return 0
         size = data[1] + FRAME_OVERHEAD
         if len(data) < size:
@@ -285,29 +301,42 @@ def wait_cmd_response(ser, timeout, log_reply, *, keep_data=True):
     return bool(response)
 
 
+def _connection_status(data) -> Optional[bool]:
+    """Return None while a leading disconnect notification may still be incomplete."""
+    disconnected = b'# DISCONNECTED'
+    first, newline, _ = data.lstrip().partition(b'\n')
+    if first.rstrip() == disconnected:
+        return False
+    if not newline and disconnected.startswith(first):
+        return None
+    return True
+
+
 def wait_for_connection_data(ser, timeout, log_reply):
     """Wait for text or binary input without consuming the first frame."""
     parser = _parser_for(ser)
     # Frames can precede the ACK, and the ACK read can include trailing data.
-    if parser.data.strip() == b'# DISCONNECTED':
-        _log_serial_input(log_reply, parser.data)
-        return False
-    if parser.frames or parser.data.strip():
+    if parser.frames and not parser.data.strip():
         return True
 
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        chunk = ser.readline()
-        if not chunk.strip():
-            continue
-        _log_serial_input(log_reply, chunk)
-        if chunk.strip() == b'# DISCONNECTED':
+    status = _connection_status(parser.data)
+    while status is None:
+        if time.monotonic() >= deadline:
+            reset_parser(ser)
             return False
-        # A line may be a text notification or only part of a binary packet.
+        chunk = ser.readline()
+        if not chunk.strip() and not parser.data.strip():
+            continue
+        # As with bytes buffered after the ACK, let the first binary read
+        # parse the input after copying the original bytes to the raw log.
         parser.early_bytes.extend(chunk)
-        parser.feed(chunk)
-        return True
-    return False
+        parser.data.extend(chunk)
+        status = _connection_status(parser.data)
+    _log_serial_input(log_reply, parser.data if status else b'# DISCONNECTED')
+    if not status:
+        reset_parser(ser)
+    return status
 
 
 def write_cmd(ser, cmd, log_command):

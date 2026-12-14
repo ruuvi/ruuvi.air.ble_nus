@@ -423,12 +423,25 @@ class TestSerialCommands(unittest.TestCase):
 
     def test_disconnect_notification_after_ack_is_not_connection_data(self):
         disconnected = b'# DISCONNECTED\r\n'
+        stale = frame(b'old')
         for reader in (hist, raw_log):
-            for replies in ([OK, disconnected], [OK + disconnected]):
+            for replies in ([OK, disconnected], [OK + disconnected], [OK + disconnected + stale],
+                            [OK, disconnected + stale], [OK + b'# DISCON', b'NECTED\r\n' + stale]):
                 with self.subTest(reader=reader.__name__, replies=replies):
                     port = serial_port(replies=replies)
                     self.assertFalse(reader.connect_device(port, MAC))
                     port.write.assert_called_once_with(f'c {MAC}\r\n'.encode())
+                    self.assertIsNone(port._ruuvi_parser)
+
+    def test_disconnect_text_inside_first_frame_is_connection_data(self):
+        payload = b'# DISCONNECTED\r\n'
+        for replies in ([OK, frame(payload)], [OK + frame(payload)]):
+            with self.subTest(replies=replies):
+                port = serial_port(replies=replies)
+                capture = io.BytesIO()
+                self.assertTrue(raw_log.connect_device(port, MAC))
+                self.assertEqual(raw_log.wait_binary_data(port, capture), payload)
+                self.assertEqual(capture.getvalue(), frame(payload))
 
     def test_command_and_first_data_timeouts(self):
         with patch(UART_TIME) as clock:
@@ -614,6 +627,33 @@ class TestBinaryFrames(unittest.TestCase):
         self.assertIs(parser.feed(expired=True, log_reply=logs.append), False)
         self.assertEqual(logs, ['Read from serial: ! ERROR: unavailable'])
         self.assertEqual(parser.early_bytes, damaged)
+
+    def test_impossible_length_cannot_supply_a_reply_at_expiry(self):
+        for length in (0, 251, 252, 253, 254, 255):
+            for payload in (OK, ERROR, b'prefix\r\n' + OK):
+                with self.subTest(length=length, payload=payload):
+                    damaged = b'$' + bytes([length]) + payload
+                    parser = uart.DataParser()
+                    logs = []
+                    for byte in damaged:
+                        self.assertIsNone(parser.feed(bytes([byte]), log_reply=logs.append))
+                    self.assertIsNone(parser.feed(expired=True, log_reply=logs.append))
+                    self.assertEqual(parser.early_bytes, damaged)
+                    self.assertEqual(logs, [])
+
+    def test_real_reply_after_impossible_length_requires_a_packet_boundary(self):
+        for length in (0, 255):
+            for embedded, reply in ((OK, ERROR), (ERROR, OK)):
+                damaged = b'$' + bytes([length]) + embedded
+                for boundary in (frame(embedded)[-3:], frame(b'B')):
+                    with self.subTest(length=length, reply=reply, boundary=boundary):
+                        parser = uart.DataParser()
+                        logs = []
+                        early = damaged + boundary
+                        self.assertIsNone(parser.feed(early + reply, log_reply=logs.append))
+                        self.assertIs(parser.feed(expired=True, log_reply=logs.append), reply == OK)
+                        self.assertEqual(parser.early_bytes, early)
+                        self.assertEqual(logs, [f"Read from serial: {reply.strip().decode()}"])
 
     def test_dollar_checksum_after_embedded_reply_is_not_a_partial_frame(self):
         # Each payload sums to '$'. The remaining CR/LF can look like a
