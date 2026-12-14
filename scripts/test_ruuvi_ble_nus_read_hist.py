@@ -72,6 +72,11 @@ def air_packet(*records, multi=False):
     return header + b''.join(records)
 
 
+def read_csv(path):
+    with path.open(newline='') as output:
+        return list(csv.DictReader(output))
+
+
 class HistoryCsvTestCase(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -82,17 +87,13 @@ class HistoryCsvTestCase(unittest.TestCase):
         timestamp.start()
         self.addCleanup(timestamp.stop)
 
-    def read_csv(self):
-        with self.csv_path.open(newline='') as output:
-            return list(csv.DictReader(output))
-
 
 class TestEnvironmentalHistory(HistoryCsvTestCase):
     def test_old_end_marker_from_mode_switch_does_not_end_new_history(self):
         measurement = frame(bytes.fromhex('00 30 10 5D6740ED FFFFF8AC'))
         port = serial_port(ENV_END, replies=[frame(ENV_END) + OK, measurement + OK])
         self.assertTrue(hist.read_hist_data(port, 'env', False, 1733763600, None))
-        row, = self.read_csv()
+        row, = read_csv(self.csv_path)
         self.assertEqual(row['temperature'], '-18.76')
 
     def test_binary_measurements_before_command_acknowledgement(self):
@@ -101,7 +102,7 @@ class TestEnvironmentalHistory(HistoryCsvTestCase):
         port = serial_port(bytes.fromhex('00 30 10 67571531 00000B0C'), ENV_END,
                            replies=[OK, humidity, pressure, OK])
         self.assertTrue(hist.read_hist_data(port, 'env', False, 1733763600, None))
-        row, = self.read_csv()
+        row, = read_csv(self.csv_path)
         self.assertEqual((row['temperature'], row['humidity'], row['pressure']), ('28.28', '66.69', '101325.0'))
 
     def test_temperature(self):
@@ -134,7 +135,7 @@ class TestEnvironmentalHistory(HistoryCsvTestCase):
         self.assertTrue(hist.read_hist_data(port, 'env', False, 0x5D674500, 3600, use_utc=True))
         self.assertEqual(port.write.call_args_list, [
             call(b'b\r\n'), call(b'w 3a 00 11 5D 67 45 00 5D 67 36 F0\r\n')])
-        rows = self.read_csv()
+        rows = read_csv(self.csv_path)
         self.assertEqual([int(row['unix_time']) for row in rows], [0x5D6740ED, 0x5D674219, 0x5D674345])
         self.assertEqual(rows[0]['local_time'], '2019-08-29 03:05:17+00:00')
         self.assertEqual([(row['temperature'], row['humidity'], row['pressure']) for row in rows], [
@@ -145,15 +146,16 @@ class TestEnvironmentalHistory(HistoryCsvTestCase):
         with patch.object(hist.time, 'time', return_value=0x5D6740ED):
             self.assertTrue(hist.read_hist_data(port, 'env', False, None, None, store_raw=True))
         port.write.assert_called_with(b'w 3a 00 11 5D 67 40 ED 00 00 00 00\r\n')
-        row, = self.read_csv()
+        row, = read_csv(self.csv_path)
         self.assertEqual(row['local_time'], str(datetime.fromtimestamp(0x5D6740ED)))
         self.assertEqual(row['temperature'], '-1876')
         self.assertEqual(row['humidity'], '')
         self.assertEqual(row['pressure'], '')
 
     def test_environment_endpoint_is_only_valid_as_end_marker(self):
+        packet = bytes.fromhex('00 3A 10 5D6740ED 00000000')
         with self.assertRaisesRegex(ValueError, 'Invalid environmental end marker'):
-            hist.HistDataEnv(bytes.fromhex('00 3A 10 5D6740ED 00000000'))
+            hist.HistDataEnv(packet)
 
 
 class TestAirHistory(HistoryCsvTestCase):
@@ -161,7 +163,7 @@ class TestAirHistory(HistoryCsvTestCase):
         multi = len(records) > 1
         port = serial_port(air_packet(*records, multi=multi), air_packet(multi=multi))
         self.assertTrue(hist.read_hist_data(port, 'airq', multi, 0, None, store_raw=raw, use_utc=True))
-        return self.read_csv()
+        return read_csv(self.csv_path)
 
     def test_multi_packet_gap_and_live_data(self):
         def record(timestamp):
@@ -179,7 +181,7 @@ class TestAirHistory(HistoryCsvTestCase):
         port.write.assert_called_with(b'w 3b 00 21 00 00 08 FC 00 00 00 00\r\n')
         self.assertEqual(len(logs.records), 1)
         self.assertIn('expected time 1905, actual time 2205', logs.output[0])
-        rows = self.read_csv()
+        rows = read_csv(self.csv_path)
         self.assertEqual([int(row['unix_time']) for row in rows], [1000, 1300, 1605, 2205])
         self.assertEqual(rows[0]['local_time'], str(datetime.fromtimestamp(1000)))
 
@@ -223,9 +225,10 @@ class TestAirHistory(HistoryCsvTestCase):
             'luminosity': ('1302700', '13027.0'), 'sound_dba_inst': ('122', '42.4'),
             'sound_dba_avg': ('148', '47.6'), 'sound_dba_peak': ('312', '80.4'),
         }
-        for field, values in expected.items():
+        for field, (expected_raw, expected_scaled) in expected.items():
             with self.subTest(field=field):
-                self.assertEqual((raw[field], scaled[field]), values)
+                self.assertEqual(raw[field], expected_raw)
+                self.assertEqual(scaled[field], expected_scaled)
 
     def test_split_fields_at_sound_limits(self):
         # The same 0xFF sound byte means 510 or 511 depending on its flag bit.
@@ -323,8 +326,9 @@ class TestSerialCommands(unittest.TestCase):
 
     def test_serial_errors_propagate_before_and_after_acknowledgement(self):
         for replies in ([OSError('closed')], [OK, OSError('closed')]):
+            port = serial_port(replies=replies)
             with self.subTest(replies=replies), self.assertRaisesRegex(OSError, 'closed'):
-                hist.connect_device(serial_port(replies=replies), MAC)
+                hist.connect_device(port, MAC)
 
     def test_disconnect_can_suppress_initial_error(self):
         port = serial_port(replies=[ERROR, ERROR, OK])
@@ -398,6 +402,79 @@ class TestBinaryFrames(unittest.TestCase):
             clock.monotonic.side_effect = [0, 0, 3]
             self.assertTrue(hist.wait_cmd_response(port))
         self.assertEqual(hist.wait_binary_data(port), b'valid')
+
+    def test_truncated_binary_text_does_not_hide_frames_before_ack(self):
+        for prefix in (b'$\x04# xx', b'$\x07! ERROR'):
+            with self.subTest(prefix=prefix):
+                early = prefix + frame(b'B') + frame(b'C')
+                port = serial_port(replies=[*io.BytesIO(early), OK])
+                capture = io.BytesIO()
+                self.assertTrue(raw_log.wait_cmd_response(port))
+                self.assertEqual(raw_log.wait_binary_data(port, capture), b'B')
+                self.assertEqual(raw_log.wait_binary_data(port, capture), b'C')
+                self.assertEqual(capture.getvalue(), early)
+                port.read.assert_not_called()
+
+    def test_expired_binary_text_preserves_frames_and_raw_bytes(self):
+        for text in (b'# xx', OK, ERROR):
+            with self.subTest(text=text):
+                early = b'$\xfa' + text + frame(b'B') + frame(b'C')
+                port = serial_port(replies=[early + OK])
+                capture = io.BytesIO()
+                with patch.object(uart, 'time') as clock:
+                    clock.monotonic.side_effect = [0, 0, 3]
+                    self.assertTrue(raw_log.wait_cmd_response(port))
+                self.assertEqual(raw_log.wait_binary_data(port, capture), b'B')
+                self.assertEqual(raw_log.wait_binary_data(port, capture), b'C')
+                self.assertEqual(capture.getvalue(), early)
+                port.read.assert_not_called()
+
+    def test_bad_checksum_preserves_binary_text_but_excludes_real_status(self):
+        for payload in (b'# xx', b'! ERROR', b'x\r\n# xx', b'# $\xff'):
+            with self.subTest(payload=payload):
+                damaged = bytearray(frame(payload))
+                damaged[-3] ^= 1
+                early = frame(b'B')
+                port = serial_port(replies=[*io.BytesIO(damaged), b'# CONNECTED\r\n', early, OK])
+                capture = io.BytesIO()
+                self.assertTrue(raw_log.wait_cmd_response(port))
+                self.assertEqual(raw_log.wait_binary_data(port, capture), b'B')
+                self.assertEqual(capture.getvalue(), damaged + early)
+                port.read.assert_not_called()
+
+    def test_ack_directly_after_expired_prefix_preserves_raw_input(self):
+        early = b'$\xfa# xx'
+        port = serial_port(b'next', replies=[early + OK])
+        capture = io.BytesIO()
+        with patch.object(uart, 'time') as clock:
+            clock.monotonic.side_effect = [0, 0, 3]
+            self.assertTrue(raw_log.wait_cmd_response(port))
+        self.assertEqual(raw_log.wait_binary_data(port, capture), b'next')
+        self.assertEqual(capture.getvalue(), early + frame(b'next'))
+
+    def test_split_reply_directly_after_truncated_packet(self):
+        prefix = b'$\x04# xx'
+        for reply in (OK, ERROR):
+            with self.subTest(reply=reply):
+                port = serial_port(replies=[prefix + reply[:3], reply[3:]])
+                self.assertEqual(raw_log.wait_cmd_response(port), reply == OK)
+
+    def test_truncated_packet_and_buffered_frame_on_opposite_sides_of_ack(self):
+        prefix = b'$\x07! ERROR'
+        later = frame(b'! OK')
+        port = serial_port(replies=[prefix + OK + later])
+        capture = io.BytesIO()
+        self.assertTrue(raw_log.wait_cmd_response(port))
+        self.assertEqual(raw_log.wait_binary_data(port, capture), b'! OK')
+        self.assertEqual(capture.getvalue(), prefix + later)
+
+    def test_unrecognized_text_before_ack_is_raw_input(self):
+        early = b'! data\r\n' + frame(b'B')
+        port = serial_port(replies=[early + OK])
+        capture = io.BytesIO()
+        self.assertTrue(raw_log.wait_cmd_response(port))
+        self.assertEqual(raw_log.wait_binary_data(port, capture), b'B')
+        self.assertEqual(capture.getvalue(), early)
 
     def test_capture_both_sides_of_a_buffered_acknowledgement(self):
         early = b'$\x01A!\r\n' + frame(b'first')  # Bad checksum resembling a reply prefix.
@@ -483,8 +560,9 @@ class TestMalformedHistory(unittest.TestCase):
 
     def test_air_rejects_bad_header_or_record_count(self):
         for data in ('00 3B', '00 30 10 00 26', '00 3B 11 00 26', '00 3B 20 02 26'):
+            packet = bytes.fromhex(data)
             with self.subTest(data=data), self.assertRaises(ValueError):
-                hist.HistDataAirq(bytes.fromhex(data))
+                hist.HistDataAirq(packet)
 
     def test_bad_headers_report_the_offending_byte(self):
         for decoder, payload, reason in (
@@ -496,8 +574,9 @@ class TestMalformedHistory(unittest.TestCase):
             (hist.HistDataAirq, '00 3B 11 00 26', 'Invalid operation: 0x11'),
             (hist.HistDataAirq, '00 99 10 00 26', 'Invalid destination: 0x99'),
         ):
+            packet = bytes.fromhex(payload)
             with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, reason):
-                decoder(bytes.fromhex(payload))
+                decoder(packet)
 
 
 class TestHistoryFailures(HistoryCsvTestCase):
@@ -515,7 +594,7 @@ class TestHistoryFailures(HistoryCsvTestCase):
                 port = serial_port(*bad, good, end)
                 self.assertTrue(hist.read_hist_data(port, req, False, 1700000000, None))
                 self.assertEqual(len(logs.records), len(bad))
-                row, = self.read_csv()
+                row, = read_csv(self.csv_path)
                 self.assertEqual(row['temperature'], temperature)
 
     def test_missing_line_feed_does_not_lose_next_record(self):
@@ -528,7 +607,7 @@ class TestHistoryFailures(HistoryCsvTestCase):
                 stream = frame(b'bad')[:-1] + frame(good) + frame(end)
                 port.read.side_effect = (bytes([byte]) for byte in stream)
                 self.assertTrue(hist.read_hist_data(port, req, False, 1700000000, None))
-                row, = self.read_csv()
+                row, = read_csv(self.csv_path)
                 self.assertEqual(row['unix_time'], str(0x5D6740ED))
 
     def test_invalid_requests_do_not_send_history_command(self):
@@ -644,10 +723,12 @@ class TestRawLog(unittest.TestCase):
         serial.Serial.return_value.__exit__.assert_called_once()
 
     def test_serial_errors_and_timeouts(self):
+        reboot_port = serial_port(replies=[OSError('closed')])
         with self.assertRaises(OSError):
-            raw_log.send_reboot_cmd_and_wait(serial_port(replies=[OSError('closed')]))
+            raw_log.send_reboot_cmd_and_wait(reboot_port)
+        connect_port = serial_port(replies=[OK, OSError('closed')])
         with self.assertRaises(OSError):
-            raw_log.connect_device(serial_port(replies=[OK, OSError('closed')]), MAC)
+            raw_log.connect_device(connect_port, MAC)
         with patch.object(raw_log, 'time') as clock:
             clock.monotonic.side_effect = [0, 4]
             self.assertFalse(raw_log.send_reboot_cmd_and_wait(serial_port()))
@@ -707,8 +788,9 @@ class TestCommandLine(unittest.TestCase):
     def test_reject_invalid_arguments_before_opening_port(self):
         for args in ((), ('--req', 'invalid'), ('--req', 'airq', '--cur_time', 'today')):
             with self.subTest(args=args):
+                port = serial_port()
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
-                    self.run_main(serial_port(), *args)
+                    self.run_main(port, *args)
                 self.assertEqual(error.exception.code, 2)
                 self.serial.Serial.assert_not_called()
 

@@ -19,6 +19,9 @@ class DataParser:
         self.frames = deque()
         self.early_bytes = bytearray()
         self.discarded = 0
+        # Zero between packets, a byte count for checksum failures, or None
+        # while searching for a boundary after a truncated frame.
+        self._binary_remaining = 0
 
     def handle_byte(self, byte):
         self.feed(bytes([byte]))
@@ -34,43 +37,78 @@ class DataParser:
 
     def feed(self, chunk=b'', *, expired=False, log_reply=None):
         """Queue packets. While waiting for a reply, recognize text only between frames."""
-        data = self.data
-        data.extend(chunk)
-        while data:
-            if log_reply is not None and data.startswith((b'!', b'#')):
-                end = data.find(b'\n') + 1
-                if not end and not expired:
-                    break
-                end = end or len(data)
-                line = data[:end].strip()
-                if line.startswith((b'# ', b'! ERROR')) or line == b'! OK':
-                    log_reply(f"Read from serial: {line.decode('ascii', errors='replace')}")
-                    del data[:end]
-                    if line.startswith(b'# '):
-                        continue
-                    # Retain any binary bytes delivered in the same read as the reply.
-                    self.early_bytes.extend(data)
-                    return line == b'! OK'
-
-            # A valid payload can itself contain '$', CR/LF or even a whole frame.
-            # Do not resynchronize until the outer frame fails or expires.
-            size = self._frame_size()
-            if size is None and not expired:
+        self.data.extend(chunk)
+        while self.data:
+            line = self._reply_line(expired) if log_reply is not None else b''
+            if line is None:
                 break
-            if size:
-                self.frames.append(data[:size])
-            else:
-                self.discarded += 1
-            # On failure only discard the candidate's first byte. The next
-            # byte might already belong to a subsequent valid frame.
-            consumed = size or 1
-            if log_reply is not None:
-                self.early_bytes.extend(data[:consumed])
-            del data[:consumed]
+            if line:
+                log_reply(f"Read from serial: {line.decode('ascii', errors='replace')}")
+                if line.startswith(b'# '):
+                    continue
+                # The next binary read will parse these bytes, already captured here.
+                self.early_bytes.extend(self.data)
+                return line == b'! OK'
+            if not self._consume_binary(expired, capture=log_reply is not None):
+                break
         return None
 
+    def _reply_line(self, expired):
+        """Consume a reply or status line. Return None for partial text, b'' for binary."""
+        data = self.data
+        if self._binary_remaining or not data.startswith((b'!', b'#')):
+            return b''
+        end = data.find(b'\n') + 1
+        if not end and not expired:
+            return None
+        end = end or len(data)
+        line = data[:end].strip()
+        if line != b'! OK' and not line.startswith((b'# ', b'! ERROR')):
+            return b''
+        if self._binary_remaining is None and not self._is_recovery_reply(line):
+            return b''
+        del data[:end]
+        return line
+
+    def _is_recovery_reply(self, line):
+        # A truncated packet can run directly into the reply. Ignore status
+        # prefixes and apparent errors that would consume another frame or ACK.
+        if line.startswith(b'# ') or b'$' in line or b'! ' in line[1:]:
+            return False
+        # Prefer a separate reply after the recovered packets, without
+        # matching command strings in the middle of a buffered payload.
+        _, separator, last = self.data.rstrip(b'\r\n').rpartition(b'\n')
+        return not separator or (last != b'! OK' and not last.startswith(b'! ERROR'))
+
+    def _consume_binary(self, expired, *, capture):
+        # A valid payload can itself contain '$', CR/LF or even a whole frame.
+        # Do not resynchronize until the outer frame fails or expires.
+        data = self.data
+        size = self._frame_size()
+        if size is None and not expired:
+            return False
+        if size and (sum(data[2:size - 3]) & 0xFF) == data[size - 3]:
+            self.frames.append(data[:size])
+            consumed = size
+            self._binary_remaining = 0
+        else:
+            # Advance one byte at a time so we can still find a frame inside
+            # the rejected candidate without interpreting its payload as text.
+            if size:
+                self._binary_remaining = max(size, self._binary_remaining or 0)
+            elif data.startswith(b'$') and self._binary_remaining == 0:
+                self._binary_remaining = None
+            if self._binary_remaining:
+                self._binary_remaining -= 1
+            self.discarded += 1
+            consumed = 1
+        if capture:
+            self.early_bytes.extend(data[:consumed])
+        del data[:consumed]
+        return True
+
     def _frame_size(self):
-        """Return a complete frame's size, zero for invalid, or None for incomplete."""
+        """Check framing before the checksum. Return zero for invalid, None for incomplete."""
         data = self.data
         if data[0] != ord('$'):
             return 0
@@ -82,8 +120,6 @@ class DataParser:
         if len(data) < size:
             return None
         if data[size - 2:size] != b'\r\n':
-            return 0
-        if (sum(data[2:size - 3]) & 0xFF) != data[size - 3]:
             return 0
         return size
 
@@ -145,24 +181,16 @@ def wait_for_connection_data(ser, timeout, log_reply):
     return False
 
 
-def wait_binary_data(ser, timeout, logger, fd_raw=None, level=logging.INFO):
-    parser = _parser_for(ser)
-    if parser.early_bytes:
-        if fd_raw is not None:
-            fd_raw.write(bytes(parser.early_bytes))
-        parser.early_bytes.clear()
-        parser.feed()
+def _wait_for_frame(ser, parser, timeout, fd_raw):
+    """Poll until a frame is available, retrying incomplete input after idle gaps."""
     last_byte = time.monotonic()
     deadline = last_byte + timeout
     while not parser.frames:
         now = time.monotonic()
         if now >= deadline:
-            if not parser.handle_timeout():
-                return None
-            break
-        if parser.data and now - last_byte >= FRAME_IDLE_TIMEOUT:
-            if parser.handle_timeout():
-                break
+            return parser.handle_timeout()
+        if parser.data and now - last_byte >= FRAME_IDLE_TIMEOUT and parser.handle_timeout():
+            return True
         poll = min(POLL_TIMEOUT, deadline - now)
         if getattr(ser, 'timeout', None) != poll:
             ser.timeout = poll
@@ -173,7 +201,18 @@ def wait_binary_data(ser, timeout, logger, fd_raw=None, level=logging.INFO):
             fd_raw.write(chunk)
         last_byte = time.monotonic()
         parser.feed(chunk)
+    return True
 
+
+def wait_binary_data(ser, timeout, logger, fd_raw=None, level=logging.INFO):
+    parser = _parser_for(ser)
+    if parser.early_bytes:
+        if fd_raw is not None:
+            fd_raw.write(bytes(parser.early_bytes))
+        parser.early_bytes.clear()
+        parser.feed()
+    if not _wait_for_frame(ser, parser, timeout, fd_raw):
+        return None
     if parser.discarded:
         logger.warning('DataParser: discarded %d bytes before recovering', parser.discarded)
         parser.discarded = 0

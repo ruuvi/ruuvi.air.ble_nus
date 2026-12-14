@@ -407,28 +407,27 @@ class HistDataAirq(HistData):
             raise ValueError(f"Length {len(self.data)} of data is less than 5")
         dest = self.data[1]
         op = self.data[2]
-        if dest == HistData.BinaryDataDest.DEST_AIRQ.value[0]:
-            if op == HistData.BinaryDataOp.OP_WRITE.value[0]:
-                self.op = HistData.BinaryDataOp.OP_WRITE
-            elif op == HistData.BinaryDataOp.OP_MULTI_WRITE.value[0]:
-                self.op = HistData.BinaryDataOp.OP_MULTI_WRITE
-            else:
-                raise ValueError(f"Invalid operation: 0x{op:02x}")
-            self.dest = HistData.BinaryDataDest.DEST_AIRQ
-            self.num_records = self.data[3]
-            self.record_len = self.data[4]
-            if self.record_len != HistRecordAirQ.LENGTH:
-                raise ValueError(f"Invalid Air record length: {self.record_len}")
-            if self.op == HistData.BinaryDataOp.OP_WRITE and self.num_records > 1:
-                raise ValueError(f"Invalid single-write record count: {self.num_records}")
-            expected_packet_len = 5 + self.record_len * self.num_records
-            if len(self.data) != expected_packet_len:
-                raise ValueError(f"Invalid data length: {len(self.data)} != {expected_packet_len}")
-            for i in range(self.num_records):
-                self.records.append(
-                    HistRecordAirQ(self.data[5 + i * self.record_len: 5 + (i + 1) * self.record_len]))
-        else:
+        if dest != HistData.BinaryDataDest.DEST_AIRQ.value[0]:
             raise ValueError(f"Invalid destination: 0x{dest:02x}")
+        if op == HistData.BinaryDataOp.OP_WRITE.value[0]:
+            self.op = HistData.BinaryDataOp.OP_WRITE
+        elif op == HistData.BinaryDataOp.OP_MULTI_WRITE.value[0]:
+            self.op = HistData.BinaryDataOp.OP_MULTI_WRITE
+        else:
+            raise ValueError(f"Invalid operation: 0x{op:02x}")
+        self.dest = HistData.BinaryDataDest.DEST_AIRQ
+        self.num_records = self.data[3]
+        self.record_len = self.data[4]
+        if self.record_len != HistRecordAirQ.LENGTH:
+            raise ValueError(f"Invalid Air record length: {self.record_len}")
+        if self.op == HistData.BinaryDataOp.OP_WRITE and self.num_records > 1:
+            raise ValueError(f"Invalid single-write record count: {self.num_records}")
+        expected_packet_len = 5 + self.record_len * self.num_records
+        if len(self.data) != expected_packet_len:
+            raise ValueError(f"Invalid data length: {len(self.data)} != {expected_packet_len}")
+        for i in range(self.num_records):
+            self.records.append(
+                HistRecordAirQ(self.data[5 + i * self.record_len: 5 + (i + 1) * self.record_len]))
 
 
 class HistDataEnvRecord(object):
