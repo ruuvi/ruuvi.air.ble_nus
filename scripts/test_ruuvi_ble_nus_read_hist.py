@@ -88,6 +88,13 @@ class HistoryCsvTestCase(unittest.TestCase):
 
 
 class TestEnvironmentalHistory(HistoryCsvTestCase):
+    def test_old_end_marker_from_mode_switch_does_not_end_new_history(self):
+        measurement = frame(bytes.fromhex('00 30 10 5D6740ED FFFFF8AC'))
+        port = serial_port(ENV_END, replies=[frame(ENV_END) + OK, measurement + OK])
+        self.assertTrue(hist.read_hist_data(port, 'env', False, 1733763600, None))
+        row, = self.read_csv()
+        self.assertEqual(row['temperature'], '-18.76')
+
     def test_binary_measurements_before_command_acknowledgement(self):
         humidity = frame(bytes.fromhex('00 31 10 67571531 00001A0D'))
         pressure = frame(bytes.fromhex('00 32 10 67571531 00018BCD'))
@@ -239,6 +246,63 @@ class TestAirHistory(HistoryCsvTestCase):
 
 
 class TestSerialCommands(unittest.TestCase):
+    def test_connect_preserves_first_frame_before_with_or_after_acknowledgement(self):
+        first = frame(b'first')
+        for reader in (hist, raw_log):
+            for replies in ([first, OK], [OK + first], [OK, first]):
+                with self.subTest(reader=reader.__name__, replies=replies):
+                    port = serial_port(b'next', replies=replies)
+                    self.assertTrue(reader.connect_device(port, MAC))
+                    self.assertEqual(port.readline.call_count, len(replies))
+                    self.assertEqual(reader.wait_binary_data(port), b'first')
+                    port.read.assert_not_called()
+                    self.assertEqual(reader.wait_binary_data(port), b'next')
+
+    def test_connect_preserves_partial_input_and_raw_capture(self):
+        packet = frame(b'a\nb')
+        for replies in ([OK + packet[:4]], [OK, packet[:4]]):
+            with self.subTest(replies=replies):
+                port = serial_port(replies=replies)
+                port.read.side_effect = (bytes([b]) for b in packet[4:])
+                capture = io.BytesIO()
+                self.assertTrue(raw_log.connect_device(port, MAC))
+                self.assertEqual(raw_log.wait_binary_data(port, capture), b'a\nb')
+                self.assertEqual(capture.getvalue(), packet)
+
+    def test_new_command_discards_queued_and_partial_input(self):
+        old = frame(b'old') + OK + b'$\xfa'
+        fresh = frame(b'fresh')
+        port = serial_port(replies=[old, fresh + OK])
+        capture = io.BytesIO()
+        self.assertTrue(raw_log.wait_cmd_response(port))
+        self.assertTrue(raw_log.wait_cmd_response(port))
+        self.assertEqual(raw_log.wait_binary_data(port, capture), b'fresh')
+        self.assertEqual(capture.getvalue(), fresh)
+
+    def test_connect_does_not_reuse_data_from_previous_request(self):
+        for reader in (hist, raw_log):
+            with self.subTest(reader=reader.__name__):
+                port = serial_port(replies=[frame(b'old') + OK, OK, frame(b'fresh')])
+                self.assertTrue(reader.wait_cmd_response(port))
+                self.assertTrue(reader.connect_device(port, MAC))
+                self.assertEqual(reader.wait_binary_data(port), b'fresh')
+
+    def test_disconnect_discards_data_received_during_disconnect(self):
+        for reader in (hist, raw_log):
+            with self.subTest(reader=reader.__name__):
+                port = serial_port(b'fresh', replies=[frame(b'old') + OK])
+                self.assertTrue(reader.disconnect_device(port))
+                self.assertEqual(reader.wait_binary_data(port), b'fresh')
+
+    def test_input_flush_clears_queued_frames_and_raw_bytes(self):
+        port = serial_port(b'fresh', replies=[frame(b'old') + OK + frame(b'older')])
+        self.assertTrue(raw_log.wait_cmd_response(port))
+        uart.reset_input_buffer(port)
+        port.reset_input_buffer.assert_called_once_with()
+        capture = io.BytesIO()
+        self.assertEqual(raw_log.wait_binary_data(port, capture), b'fresh')
+        self.assertEqual(capture.getvalue(), frame(b'fresh'))
+
     def test_connect_waits_for_first_data_after_acknowledgement(self):
         port = serial_port(replies=[b'', b'# CONNECTED\r\n', OK, b'\r\n', b'$ 05 01\r\n'])
         self.assertTrue(hist.connect_device(port, MAC))
@@ -251,7 +315,7 @@ class TestSerialCommands(unittest.TestCase):
         port.readline.assert_called_once()
 
     def test_command_and_first_data_timeouts(self):
-        with patch.object(uart, 'time') as clock, patch.object(hist, 'time', clock):
+        with patch.object(uart, 'time') as clock:
             clock.monotonic.side_effect = [0, 1, 3]
             self.assertFalse(hist.wait_cmd_response(serial_port(replies=[b''])))
             clock.monotonic.side_effect = [0, 0, 1, 5]
@@ -493,6 +557,13 @@ class TestHistoryFailures(HistoryCsvTestCase):
 
 
 class TestRawLog(unittest.TestCase):
+    def test_reboot_does_not_leak_binary_data_into_capture(self):
+        port = serial_port(b'fresh', replies=[b'# ==== REBOOT ====\r\n', frame(b'old') + OK])
+        self.assertTrue(raw_log.send_reboot_cmd_and_wait(port))
+        capture = io.BytesIO()
+        self.assertEqual(raw_log.wait_binary_data(port, capture), b'fresh')
+        self.assertEqual(capture.getvalue(), frame(b'fresh'))
+
     def test_capture_is_byte_exact_through_timeouts_and_deadline(self):
         corrupt = b'$\x01AB\r\n'
         prefix = b'$\x10x'
@@ -580,7 +651,8 @@ class TestRawLog(unittest.TestCase):
         with patch.object(raw_log, 'time') as clock:
             clock.monotonic.side_effect = [0, 4]
             self.assertFalse(raw_log.send_reboot_cmd_and_wait(serial_port()))
-            clock.monotonic.side_effect = [0, 5]
+        with patch.object(uart, 'time') as clock:
+            clock.monotonic.side_effect = [0, 0, 0, 5]
             self.assertFalse(raw_log.connect_device(serial_port(), MAC))
 
     def test_console_filter_and_colors(self):

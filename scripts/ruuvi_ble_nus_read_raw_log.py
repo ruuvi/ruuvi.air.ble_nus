@@ -218,11 +218,12 @@ def parse_arguments():
     return arguments
 
 
-def wait_cmd_response(ser, timeout=3):
-    return uart.wait_cmd_response(ser, timeout, logger.debug)
+def wait_cmd_response(ser, timeout=3, *, keep_data=True):
+    return uart.wait_cmd_response(ser, timeout, logger.debug, keep_data=keep_data)
 
 
 def send_reboot_cmd_and_wait(ser):
+    uart.reset_parser(ser)
     reboot_timeout = 3
     start_time = time.monotonic()
     # logger.info("Send reboot cmd")
@@ -241,7 +242,7 @@ def send_reboot_cmd_and_wait(ser):
                 flag_rebooted = True
                 break
         if flag_rebooted:
-            flag_resp_ok = wait_cmd_response(ser)
+            flag_resp_ok = wait_cmd_response(ser, keep_data=False)
         return flag_resp_ok
     except Exception as e:
         logger.error(f'Error reading from serial port: {e}')
@@ -254,20 +255,12 @@ def connect_device(ser, mac_addr):
         logger.error(f'Failed to connect to device with MAC address: {mac_addr}')
         return False
     logger.info(f'Connected to device with MAC address: {mac_addr}')
-    timeout = 4
-    start_time = time.monotonic()
-    flag_received_data = False
     try:
-        while not flag_received_data and (time.monotonic() - start_time < timeout):
-            line = ser.readline().decode('ascii', errors='ignore').strip()
-            if not line:
-                continue
-            logger.debug(f'Read from serial: {line}')
-            flag_received_data = True
+        received_data = uart.wait_for_connection_data(ser, 4, logger.debug)
     except Exception as e:
         logger.error(f'Error reading from serial port: {e}')
         raise
-    if not flag_received_data:
+    if not received_data:
         logger.error(f'Failed to receive any data from device')
         return False
     return True
@@ -275,7 +268,7 @@ def connect_device(ser, mac_addr):
 def disconnect_device(ser):
     logger.info(f'Disconnect from device')
     write_cmd(ser, f'd\r\n')
-    if not wait_cmd_response(ser):
+    if not wait_cmd_response(ser, keep_data=False):
         logger.error(f'Failed to disconnect from device')
         return False
     logger.info(f'Disconnected from device')

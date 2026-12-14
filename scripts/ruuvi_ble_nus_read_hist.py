@@ -167,8 +167,8 @@ def parse_arguments():
     return arguments
 
 
-def wait_cmd_response(ser, timeout=3):
-    return uart.wait_cmd_response(ser, timeout, logger.info)
+def wait_cmd_response(ser, timeout=3, *, keep_data=True):
+    return uart.wait_cmd_response(ser, timeout, logger.info, keep_data=keep_data)
 
 
 def connect_device(ser, mac_addr):
@@ -178,20 +178,12 @@ def connect_device(ser, mac_addr):
         logger.error(f'Failed to connect to device with MAC address: {mac_addr}')
         return False
     logger.info(f'Connected to device with MAC address: {mac_addr}')
-    timeout = 4
-    start_time = time.monotonic()
-    flag_received_data = False
     try:
-        while not flag_received_data and (time.monotonic() - start_time < timeout):
-            line = ser.readline().decode('ascii', errors='ignore').strip()
-            if not line:
-                continue
-            logger.info(f'Read from serial: {line}')
-            flag_received_data = True
+        received_data = uart.wait_for_connection_data(ser, 4, logger.info)
     except Exception as e:
         logger.error(f'Error reading from serial port: {e}')
         raise
-    if not flag_received_data:
+    if not received_data:
         logger.error(f'Failed to receive any data from device')
         return False
     return True
@@ -199,7 +191,7 @@ def connect_device(ser, mac_addr):
 def disconnect_device(ser, ignore_error=False):
     logger.info(f'Disconnect from device')
     write_cmd(ser, f'd\r\n')
-    if not wait_cmd_response(ser):
+    if not wait_cmd_response(ser, keep_data=False):
         if not ignore_error:
             logger.error(f'Failed to disconnect from device')
         return False
@@ -659,7 +651,7 @@ def read_hist_data_env(ser, req, cur_time, time_start, store_raw=False, use_utc=
 def read_hist_data(ser, req, flag_multi, cur_time, time_interval, store_raw=False, use_utc=False):
     logger.info("Set binary mode")
     write_cmd(ser, 'b\r\n')
-    if not wait_cmd_response(ser, timeout=3):
+    if not wait_cmd_response(ser, timeout=3, keep_data=False):
         logger.error("Failed to read historical data")
         return False
 
@@ -689,7 +681,7 @@ def main():
 
     with serial.Serial(args.port, baudrate=115200, timeout=1) as ser:
         disconnect_device(ser, ignore_error=True)
-        ser.reset_input_buffer()
+        uart.reset_input_buffer(ser)
         if connect_device(ser, args.mac_addr):
             try:
                 read_hist_data(ser, args.req, args.multi, args.cur_time, args.time_interval, args.raw, args.utc)

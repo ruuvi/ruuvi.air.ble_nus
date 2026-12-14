@@ -88,17 +88,28 @@ class DataParser:
         return size
 
 
+def reset_parser(ser):
+    """Discard queued frames, partial packets and pending raw capture bytes."""
+    ser._ruuvi_parser = None
+
+
+def reset_input_buffer(ser):
+    reset_parser(ser)
+    ser.reset_input_buffer()
+
+
 def _parser_for(ser):
-    # A command reply and successive reads share the same stream, including
-    # packets recovered together after a bad length. Never share state across ports.
+    # Successive reads for one request can share several recovered packets.
     parser = getattr(ser, '_ruuvi_parser', None)
     if not isinstance(parser, DataParser):
         parser = ser._ruuvi_parser = DataParser()
     return parser
 
 
-def wait_cmd_response(ser, timeout, log_reply):
-    parser = _parser_for(ser)
+def wait_cmd_response(ser, timeout, log_reply, *, keep_data=True):
+    """Start a new request. Only a successful reply can hand data to its reader."""
+    reset_parser(ser)
+    parser = DataParser()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         chunk = ser.readline()
@@ -109,10 +120,29 @@ def wait_cmd_response(ser, timeout, log_reply):
     else:
         # A truncated packet may have hidden the actual reply.
         response = parser.feed(log_reply=log_reply, expired=True)
-    if not response:
-        # A failed request must not leak stale packets into the next one.
-        ser._ruuvi_parser = DataParser()
+    if response and keep_data:
+        ser._ruuvi_parser = parser
     return bool(response)
+
+
+def wait_for_connection_data(ser, timeout, log_reply):
+    """Wait for text or binary input without consuming the first frame."""
+    parser = _parser_for(ser)
+    # Frames can precede the ACK, and the ACK read can include trailing data.
+    if parser.frames or parser.data.strip():
+        return True
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        chunk = ser.readline()
+        if not chunk.strip():
+            continue
+        # A line may be a text notification or only part of a binary packet.
+        parser.early_bytes.extend(chunk)
+        parser.feed(chunk)
+        log_reply(f"Read from serial: {chunk.decode('ascii', errors='replace').strip()}")
+        return True
+    return False
 
 
 def wait_binary_data(ser, timeout, logger, fd_raw=None, level=logging.INFO):
