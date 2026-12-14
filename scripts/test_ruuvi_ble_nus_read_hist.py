@@ -33,12 +33,29 @@ def frame(payload):
     return b'$' + bytes([len(payload)]) + payload + bytes([sum(payload) & 0xFF]) + b'\r\n'
 
 
+def damaged_frames(payload):
+    wrong_length = bytearray(frame(payload))
+    wrong_length[1] ^= 0x04
+    yield bytes(wrong_length)
+    bad_trailer = bytearray(frame(payload))
+    bad_trailer[-3] ^= 1
+    bad_trailer[-2] = ord('!')
+    yield bytes(bad_trailer)
+
+
 def serial_port(*packets, replies=(OK, OK)):
     """Supply line replies followed by framed history packets, one byte per read."""
     port = Mock()
     port.readline.side_effect = replies
     port.read.side_effect = (bytes([b]) for packet in packets for b in frame(packet))
     return port
+
+
+def wait_for_reply(reader, port, reads):
+    """Let an ambiguous reply reach the command deadline after the scripted reads."""
+    with patch(UART_TIME) as clock:
+        clock.monotonic.side_effect = [0] * (reads + 1) + [3]
+        return reader.wait_cmd_response(port)
 
 
 class TimedPort:
@@ -410,9 +427,10 @@ class TestBinaryFrames(unittest.TestCase):
 
     def assert_recovered_before_ack(self, early):
         # Match readline() splitting at every LF, including those inside payloads.
-        port = serial_port(replies=[*io.BytesIO(early), OK])
+        replies = [*io.BytesIO(early), OK]
+        port = serial_port(replies=replies)
         capture = io.BytesIO()
-        self.assertTrue(raw_log.wait_cmd_response(port))
+        self.assertTrue(wait_for_reply(raw_log, port, len(replies)))
         self.assertEqual(raw_log.wait_binary_data(port, capture), b'B')
         self.assertEqual(raw_log.wait_binary_data(port, capture), b'C')
         self.assertEqual(capture.getvalue(), early)
@@ -443,9 +461,10 @@ class TestBinaryFrames(unittest.TestCase):
                 damaged = bytearray(frame(payload))
                 damaged[-3] ^= 1
                 early = frame(b'B')
-                port = serial_port(replies=[*io.BytesIO(damaged), b'# CONNECTED\r\n', early, OK])
+                replies = [*io.BytesIO(damaged), b'# CONNECTED\r\n', early, OK]
+                port = serial_port(replies=replies)
                 capture = io.BytesIO()
-                self.assertTrue(raw_log.wait_cmd_response(port))
+                self.assertTrue(wait_for_reply(raw_log, port, len(replies)))
                 self.assertEqual(raw_log.wait_binary_data(port, capture), b'B')
                 self.assertEqual(capture.getvalue(), damaged + early)
                 port.read.assert_not_called()
@@ -458,7 +477,7 @@ class TestBinaryFrames(unittest.TestCase):
                 replies = [*io.BytesIO(damaged), b'# CONNECTED\r\n', OK]
                 port = serial_port(replies=replies)
                 capture = io.BytesIO()
-                self.assertTrue(raw_log.wait_cmd_response(port))
+                self.assertTrue(wait_for_reply(raw_log, port, len(replies)))
                 self.assertEqual(port.readline.call_count, len(replies))
                 self.assertEqual(raw_log.wait_binary_data(port, capture), b'B')
                 self.assertEqual(capture.getvalue(), damaged)
@@ -470,6 +489,122 @@ class TestBinaryFrames(unittest.TestCase):
                 damaged = bytearray(frame(b'! ERROR: sample\r\n'))
                 damaged[index] = ord('!')
                 self.assert_recovered_before_ack(damaged + frame(b'B') + frame(b'C'))
+
+    def test_damaged_packet_cannot_override_real_command_reply(self):
+        for reader in (hist, raw_log):
+            for payload, reply in ((OK, ERROR), (b'! ERROR: sample\r\n', OK)):
+                for damaged in damaged_frames(payload):
+                    with self.subTest(reader=reader.__name__, damaged=damaged):
+                        early = damaged + frame(b'B') + frame(b'C')
+                        wire = early + reply
+                        stream = io.BytesIO(wire)
+                        port = Mock(readline=stream.readline, read=lambda size: stream.read(size))
+                        self.assertEqual(wait_for_reply(reader, port, wire.count(b'\n')), reply == OK)
+                        self.assertEqual(stream.tell(), len(wire))
+                        if reply == OK:
+                            self.assertEqual(reader.wait_binary_data(port), b'B')
+                            self.assertEqual(reader.wait_binary_data(port), b'C')
+
+    def test_damaged_packet_keeps_embedded_replies_in_raw_capture(self):
+        for payload in (OK, b'! ERROR: sample\r\n'):
+            for damaged in damaged_frames(payload):
+                with self.subTest(damaged=damaged):
+                    self.assert_recovered_before_ack(damaged + frame(b'B') + frame(b'C'))
+
+    def test_embedded_line_boundary_does_not_restore_command_parsing(self):
+        # The bad length puts the first CR/LF exactly at the expected frame end.
+        for prefix in (b'', b'# status\r\n', frame(b'N'), b'# status\r\n' + frame(b'N')):
+            for embedded, reply in ((OK, ERROR), (ERROR, OK)):
+                damaged = bytearray(frame(b'prefix\r\n' + prefix + embedded))
+                damaged[1] = 5
+                early = damaged + frame(b'B') + frame(b'C')
+                wire = early + reply
+                for chunks in ([wire], io.BytesIO(wire), (bytes([b]) for b in wire)):
+                    with self.subTest(prefix=prefix, embedded=embedded, chunks=type(chunks).__name__):
+                        parser = uart.DataParser()
+                        logs = []
+                        for chunk in chunks:
+                            self.assertIsNone(parser.feed(chunk, log_reply=logs.append))
+                        result = parser.feed(expired=True, log_reply=logs.append)
+                        self.assertIs(result, reply == OK)
+                        self.assertEqual(logs, [f"Read from serial: {reply.strip().decode()}"])
+                        self.assertEqual(parser.early_bytes, early)
+                        expected = [frame(b'B'), frame(b'C')]
+                        if frame(b'N') in prefix:
+                            expected.insert(0, frame(b'N'))
+                        self.assertEqual(list(parser.frames), expected)
+
+    def test_truncated_frame_after_embedded_ack_does_not_hide_real_error(self):
+        early = b'$\x02AA\r\n' + OK + b'$\xfa' + frame(b'B')
+        parser = uart.DataParser()
+        logs = []
+        self.assertIsNone(parser.feed(early + ERROR, log_reply=logs.append))
+        self.assertIs(parser.feed(expired=True, log_reply=logs.append), False)
+        self.assertEqual(parser.early_bytes, early)
+        self.assertEqual(parser.get_received_data(), b'B')
+
+    def test_partial_frame_after_recovered_reply_survives_command_deadline(self):
+        early = b'$\x04# xx'
+        packet = frame(b'a\nb')
+        port = serial_port(replies=[early + OK + packet[:4]])
+        port.read.side_effect = (bytes([b]) for b in packet[4:])
+        capture = io.BytesIO()
+        self.assertTrue(wait_for_reply(raw_log, port, 1))
+        self.assertEqual(raw_log.wait_binary_data(port, capture), b'a\nb')
+        self.assertEqual(capture.getvalue(), early + packet)
+
+    def test_status_after_recovered_reply_keeps_command_result(self):
+        prefix = b'$\x04# xx'
+        for reply in (OK, ERROR):
+            with self.subTest(reply=reply):
+                parser = uart.DataParser()
+                logs = []
+                wire = prefix + reply + b'# CONNECTED\r\n' + frame(b'B')
+                for line in io.BytesIO(wire):
+                    self.assertIsNone(parser.feed(line, log_reply=logs.append))
+                self.assertIs(parser.feed(expired=True, log_reply=logs.append), reply == OK)
+                self.assertEqual(logs, [f"Read from serial: {reply.strip().decode()}",
+                                        "Read from serial: # CONNECTED"])
+                self.assertEqual(parser.early_bytes, prefix + frame(b'B'))
+                self.assertEqual(parser.get_received_data(), b'B')
+
+    def test_reply_beyond_longest_possible_packet_is_immediate(self):
+        damaged = bytearray(frame(b'x' * uart.MAX_PAYLOAD))
+        damaged[1] = 1
+        parser = uart.DataParser()
+        self.assertTrue(parser.feed(damaged + OK, log_reply=Mock()))
+        self.assertEqual(parser.early_bytes, damaged)
+
+    def test_valid_short_frame_followed_by_reply_is_unambiguous(self):
+        for reply in (OK, ERROR):
+            with self.subTest(reply=reply):
+                parser = uart.DataParser()
+                packet = b'$\x01AA\r\n'
+                self.assertIsNone(parser.feed(packet, log_reply=Mock()))
+                self.assertIs(parser.feed(reply, log_reply=Mock()), reply == OK)
+                self.assertEqual(parser.early_bytes, packet)
+                self.assertEqual(parser.get_received_data(), b'A')
+
+    def test_confirmed_reply_supersedes_candidate_before_long_frame(self):
+        early = b'$\x02xx' + ERROR + frame(b'A' * uart.MAX_PAYLOAD)
+        parser = uart.DataParser()
+        logs = []
+        self.assertTrue(parser.feed(early + OK, log_reply=logs.append))
+        self.assertEqual(logs, ['Read from serial: ! OK'])
+        self.assertEqual(parser.early_bytes, early)
+        self.assertEqual(parser.get_received_data(), b'A' * uart.MAX_PAYLOAD)
+
+    def test_embedded_ack_with_trailing_damage_is_not_a_reply_at_expiry(self):
+        for damaged in damaged_frames(OK):
+            with self.subTest(damaged=damaged):
+                parser = uart.DataParser()
+                log_reply = Mock()
+                for line in io.BytesIO(damaged + frame(b'B')):
+                    self.assertIsNone(parser.feed(line, log_reply=log_reply))
+                self.assertIsNone(parser.feed(expired=True, log_reply=log_reply))
+                log_reply.assert_not_called()
+                self.assertEqual(parser.early_bytes, damaged + frame(b'B'))
+                self.assertEqual(parser.get_received_data(), b'B')
 
     def test_truncated_packet_can_end_at_the_real_ack_boundary(self):
         # The corrupt length counts the ACK's CR/LF as the frame terminator.
@@ -487,7 +622,7 @@ class TestBinaryFrames(unittest.TestCase):
         # The last payload bytes and the wrong checksum together spell "! OK".
         damaged = frame(frame(b'B') + b'! O')[:-3] + b'K\r\n'
         port = serial_port(replies=[*io.BytesIO(damaged), ERROR])
-        self.assertFalse(hist.wait_cmd_response(port))
+        self.assertFalse(wait_for_reply(hist, port, 3))
 
     def test_ack_start_can_look_like_the_missing_checksum(self):
         # The payload's checksum would be '!', also the first byte of the ACK.
@@ -515,14 +650,14 @@ class TestBinaryFrames(unittest.TestCase):
             for reply in (OK, ERROR):
                 with self.subTest(prefix=prefix, reply=reply):
                     port = serial_port(replies=[prefix + reply[:3], reply[3:]])
-                    self.assertEqual(raw_log.wait_cmd_response(port), reply == OK)
+                    self.assertEqual(wait_for_reply(raw_log, port, 2), reply == OK)
 
     def test_truncated_packet_and_buffered_frame_on_opposite_sides_of_ack(self):
         prefix = b'$\x07! ERROR'
         later = frame(b'! OK')
         port = serial_port(replies=[prefix + OK + later])
         capture = io.BytesIO()
-        self.assertTrue(raw_log.wait_cmd_response(port))
+        self.assertTrue(wait_for_reply(raw_log, port, 1))
         self.assertEqual(raw_log.wait_binary_data(port, capture), b'! OK')
         self.assertEqual(capture.getvalue(), prefix + later)
 
@@ -539,7 +674,7 @@ class TestBinaryFrames(unittest.TestCase):
         later = frame(b'second')
         port = serial_port(replies=[b'# CONNECTED\r\n' + early + OK + later])
         capture = io.BytesIO()
-        self.assertTrue(raw_log.wait_cmd_response(port))
+        self.assertTrue(wait_for_reply(raw_log, port, 1))
         self.assertEqual(raw_log.wait_binary_data(port, capture), b'first')
         self.assertEqual(raw_log.wait_binary_data(port, capture), b'second')
         self.assertEqual(capture.getvalue(), early + later)

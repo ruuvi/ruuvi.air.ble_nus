@@ -14,7 +14,6 @@ from typing import Optional
 MAX_PAYLOAD = 250
 POLL_TIMEOUT = 0.5
 FRAME_IDLE_TIMEOUT = 1.0
-ACK = b'! OK\r\n'
 
 
 def _read_requirements(path):
@@ -75,9 +74,11 @@ class DataParser:
         self.frames = deque()
         self.early_bytes = bytearray()
         self.discarded = 0
-        # Zero between packets, a byte count for known binary data, or None
-        # while searching for a boundary after a truncated frame.
-        self._binary_remaining: Optional[int] = 0
+        self._binary_remaining = 0
+        # Offsets refer to early_bytes, which keeps tentative text in wire order.
+        self._recovery_end = 0
+        self._pending_lines = []
+        self._reply_index: Optional[int] = None
 
     def handle_byte(self, byte):
         self.feed(bytes([byte]))
@@ -94,88 +95,114 @@ class DataParser:
     def feed(self, chunk=b'', *, expired=False, log_reply=None):
         """Queue packets. While waiting for a reply, recognize text only between frames."""
         self.data.extend(chunk)
+        confirmed = self._parse_input(expired, log_reply)
+        if log_reply is None or self._reply_index is None or not (confirmed or expired):
+            return None
+        reply = self._pending_lines[self._reply_index]
+        response = self.early_bytes[reply].strip() == b'! OK'
+        for span in self._pending_lines:
+            line = self.early_bytes[span].strip()
+            log_reply(f"Read from serial: {line.decode('ascii', errors='replace')}")
+        for span in reversed(self._pending_lines):
+            del self.early_bytes[span]
+        self._clear_pending_lines()
+        # The next binary read will parse these bytes, already captured here.
+        self.early_bytes.extend(self.data)
+        return response
+
+    def _parse_input(self, expired, log_reply):
+        """Return True only for a reply outside the possible damaged packet."""
         while self.data:
-            if log_reply is not None:
-                line = self._reply_line(expired)
-                if line is None:
-                    break
-                if line:
-                    log_reply(f"Read from serial: {line.decode('ascii', errors='replace')}")
-                    if line.startswith(b'# '):
-                        continue
-                    # The next binary read will parse these bytes, already captured here.
-                    self.early_bytes.extend(self.data)
-                    return line == b'! OK'
-            if not self._consume_binary(expired, capture=log_reply is not None):
+            line = self._reply_line(expired) if log_reply is not None else b''
+            if line is None:
                 break
-        return None
+            if not line:
+                if not self._consume_binary(expired, capture=log_reply is not None):
+                    break
+            elif len(self.early_bytes) < self._recovery_end:
+                self._remember_line(line)
+            elif log_reply is not None and line.startswith(b'# '):
+                log_reply(f"Read from serial: {line.strip().decode('ascii', errors='replace')}")
+            else:
+                self._remember_line(line)
+                return True
+        return False
+
+    def _remember_line(self, line):
+        # Keep tentative status lines and a reply in the capture. A later
+        # reply supersedes them without moving any of the intervening frames.
+        if line.startswith(b'!'):
+            if self._reply_index is not None:
+                # Status lines following the old candidate can belong to
+                # the real reply. Leave them pending.
+                del self._pending_lines[:self._reply_index + 1]
+            self._reply_index = len(self._pending_lines)
+        start = len(self.early_bytes)
+        self.early_bytes.extend(line)
+        self._pending_lines.append(slice(start, len(self.early_bytes)))
+
+    def _clear_pending_lines(self):
+        self._pending_lines.clear()
+        self._reply_index = None
 
     def _reply_line(self, expired):
         """Consume a reply or status line. Return None for partial text, b'' for binary."""
         data = self.data
         if not data.startswith((b'!', b'#')):
             return b''
-        if self._binary_remaining:
-            return self._overlapping_ack(expired)
         end = data.find(b'\n') + 1
         if not end and not expired:
             return None
         end = end or len(data)
-        line = data[:end].strip()
-        if line != b'! OK' and not line.startswith((b'# ', b'! ERROR')):
+        line = data[:end]
+        if line.strip() != b'! OK' and not line.startswith((b'# ', b'! ERROR')):
             return b''
-        if self._binary_remaining is None and not self._is_recovery_reply(line):
-            return b''
+        if len(self.early_bytes) < self._recovery_end:
+            if not self._possible_reply(line):
+                return b''
+            self._binary_remaining = 0
         del data[:end]
         return line
 
-    def _overlapping_ack(self, expired):
-        # A truncated frame can borrow bytes from the ACK as its checksum or
-        # terminator. Keep an ambiguous suffix pending until more input arrives.
-        if not ACK.startswith(self.data):
-            return b''
-        if not expired:
-            return None
-        if self.data != ACK:
-            return b''
-        self._binary_remaining = 0
-        self.data.clear()
-        return ACK.rstrip()
-
-    def _is_recovery_reply(self, line):
-        # A truncated packet can run directly into the reply. Ignore status
-        # prefixes and apparent errors that would consume another frame or ACK.
-        if line.startswith(b'# ') or b'$' in line or b'! ' in line[1:]:
+    def _possible_reply(self, line):
+        # A truncated frame can overlap a real reply, but a line wholly
+        # inside it belongs to the binary capture.
+        if self._binary_remaining and (len(line) < self._binary_remaining or line.startswith(b'# ')):
             return False
-        # Prefer a separate reply after the recovered packets, without
-        # matching command strings in the middle of a buffered payload.
-        _, separator, last = self.data.rstrip(b'\r\n').rpartition(b'\n')
-        return not separator or (last != b'! OK' and not last.startswith(b'! ERROR'))
+        return line.endswith(b'\r\n') and b'$' not in line and b'! ' not in line[1:]
 
     def _consume_binary(self, expired, *, capture):
         # A valid payload can itself contain '$', CR/LF or even a whole frame.
         # Do not resynchronize until the outer frame fails or expires.
         data = self.data
         size = self._check_frame()
-        if size is None and not expired:
+        if size is None and (not expired or self._preserve_partial_frame()):
             return False
         if size:
             self.frames.append(data[:size])
             consumed = size
         else:
+            # Unframed trailing bytes disprove a tentative command boundary.
+            self._clear_pending_lines()
             # Advance one byte at a time so we can still find a frame inside
             # the rejected candidate without interpreting its payload as text.
-            if data.startswith(b'$') and self._binary_remaining == 0:
-                self._binary_remaining = None
+            if capture and data.startswith(b'$'):
+                # The length itself may be corrupt. Even a good nested
+                # frame cannot prove that the outer packet has ended.
+                self._recovery_end = len(self.early_bytes) + MAX_PAYLOAD + 5
             self.discarded += 1
             consumed = 1
         # A recovered frame may end before the rejected outer packet does.
-        if self._binary_remaining:
-            self._binary_remaining -= consumed
+        self._binary_remaining = max(0, self._binary_remaining - consumed)
         if capture:
             self.early_bytes.extend(data[:consumed])
         del data[:consumed]
         return True
+
+    def _preserve_partial_frame(self):
+        # Keep the prefix after a tentative reply unless a later command
+        # could be hidden inside another truncated frame.
+        return self._reply_index is not None and b'! OK\r\n' not in self.data and b'! ERROR' not in self.data
 
     def _check_frame(self):
         """Mark binary bytes and return the valid frame size, zero for invalid or None for incomplete."""
@@ -195,7 +222,7 @@ class DataParser:
             # With a missing terminator, only the bytes through the checksum
             # are known to be binary. A real reply may start immediately after it.
             binary_size = size if terminated else size - 2
-            self._binary_remaining = max(self._binary_remaining or 0, binary_size)
+            self._binary_remaining = max(self._binary_remaining, binary_size)
         return size if terminated and checksum_ok else 0
 
 
