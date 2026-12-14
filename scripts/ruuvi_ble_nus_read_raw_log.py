@@ -9,16 +9,17 @@
 # -----------------------------------------------------------------------------------
 
 import argparse
-import time
 import logging
 import sys
-import os
-import subprocess
-import re
+import time
 from datetime import datetime
+from pathlib import Path
+from typing import Optional
 
 import ruuvi_ble_nus_uart as uart
-from ruuvi_ble_nus_uart import DataParser
+
+# Keep the reader module's original parser API available to callers.
+DataParser = uart.DataParser
 
 description = """
 This script is designed to download raw log records from RuuviAir.
@@ -33,66 +34,8 @@ python3 ruuvi_ble_nus_read_raw_log.py --port /dev/ttyACM5 --mac_addr E1:9D:F3:4F
 
 """
 
-requirements = ['pyserial']
+REQUIREMENTS_PATH = Path(__file__).with_name('requirements.txt')
 
-def check_environment():
-    def realpath(path):
-        """
-        Return the canonical path with a normalized case.
-
-        It is useful on Windows for comparison paths in a case-insensitive manner.
-        On Unix and Mac OS X it works as `os.path.realpath()` only.
-        """
-        return os.path.normcase(os.path.realpath(path))
-
-    if sys.version_info[0] < 3:
-        print("ERROR: Support for Python 2 is deprecated.")
-        sys.exit(1)
-    elif sys.version_info[0] == 3 and sys.version_info[1] < 8:
-        print("ERROR: Python 3 versions older than 3.8 are not supported.")
-        sys.exit(1)
-
-    from importlib.metadata import version as package_version, PackageNotFoundError
-
-    list_of_requirements = requirements
-    list_of_requirements_from_file = []
-    requirements_path = realpath(os.path.join(os.path.dirname(__file__), "requirements.txt"))
-    if os.path.isfile(requirements_path):
-        with open(requirements_path) as f:
-            for line in f:
-                line = line.strip()
-                if line == '':
-                    continue
-                if line.startswith('file://'):
-                    line = os.path.basename(line)
-                if line.startswith('-e') and '#egg=' in line:
-                    # version control URLs, take the egg= part at the end only
-                    line = re.search(r'#egg=(\S+)', line).group(1)
-                list_of_requirements_from_file.append(line)
-        diff1 = [item for item in requirements if item not in list_of_requirements_from_file]
-        if len(diff1) > 0:
-            print(f"WARNING: The following Python requirements are missing in the {requirements_path}: {diff1}")
-            sys.exit(1)
-        list_of_requirements = list_of_requirements_from_file
-
-    not_satisfied = []
-    for package in list_of_requirements:
-        try:
-            package_version(package)
-        except PackageNotFoundError:
-            not_satisfied.append(package)
-
-    if len(not_satisfied) > 0:
-        print(f'The following Python requirements are not satisfied: {not_satisfied}')
-        try:
-            cmd_with_args = ['pip', 'install']
-            cmd_with_args.extend(not_satisfied)
-            print('Install missing requirements:')
-            print(' '.join(cmd_with_args))
-            subprocess.check_call(cmd_with_args)
-        except subprocess.CalledProcessError as e:
-            error("'pip install' execution failed.")
-            sys.exit(e.returncode)
 
 parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
 
@@ -248,40 +191,22 @@ def send_reboot_cmd_and_wait(ser):
         logger.error(f'Error reading from serial port: {e}')
         raise
 
+
 def connect_device(ser, mac_addr):
-    logger.info(f'Connect to device with MAC address: {mac_addr}')
-    write_cmd(ser, f'c {mac_addr}\r\n')
-    if not wait_cmd_response(ser):
-        logger.error(f'Failed to connect to device with MAC address: {mac_addr}')
-        return False
-    logger.info(f'Connected to device with MAC address: {mac_addr}')
-    try:
-        received_data = uart.wait_for_connection_data(ser, 4, logger.debug)
-    except Exception as e:
-        logger.error(f'Error reading from serial port: {e}')
-        raise
-    if not received_data:
-        logger.error(f'Failed to receive any data from device')
-        return False
-    return True
+    return uart.connect_device(ser, mac_addr, logger, logger.debug)
+
 
 def disconnect_device(ser):
-    logger.info(f'Disconnect from device')
-    write_cmd(ser, f'd\r\n')
-    if not wait_cmd_response(ser, keep_data=False):
-        logger.error(f'Failed to disconnect from device')
-        return False
-    logger.info(f'Disconnected from device')
-    return True
+    return uart.disconnect_device(ser, logger, logger.debug)
 
 
-def wait_binary_data(ser, fd_raw=None, timeout=2) -> bytearray | None:
+def wait_binary_data(ser, fd_raw=None, timeout=2) -> Optional[bytearray]:
     return uart.wait_binary_data(ser, timeout, logger.logger, fd_raw, level=logging.DEBUG)
 
 
 def write_cmd(ser, cmd):
-    logger.debug(f'Write cmd to UART: {cmd.strip()}')
-    ser.write(cmd.encode('ascii'))
+    uart.write_cmd(ser, cmd, logger.debug)
+
 
 def read_raw_log(ser):
     logger.debug("Set binary mode")
@@ -330,6 +255,10 @@ def main():
             finally:
                 disconnect_device(ser)
     pass
+
+
+def check_environment(requirements_path=REQUIREMENTS_PATH):
+    uart.check_environment(requirements_path, error)
 
 
 if __name__ == "__main__":

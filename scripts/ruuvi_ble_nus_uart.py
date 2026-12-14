@@ -1,14 +1,69 @@
-"""UART framing and command replies shared by the Ruuvi NUS readers."""
+"""Shared startup checks, UART framing and commands for the Ruuvi NUS readers."""
 
 from collections import deque
 import logging
+from pathlib import Path
+import re
+import subprocess
+import sys
 import time
+from typing import Optional
 
 
 # uart_tx_writeln_buf_binary() uses a 255-byte buffer, including $/length/checksum/CR/LF.
 MAX_PAYLOAD = 250
 POLL_TIMEOUT = 0.5
 FRAME_IDLE_TIMEOUT = 1.0
+
+
+def _read_requirements(path):
+    if not path.is_file():
+        return ['pyserial']
+
+    packages = []
+    for line in path.read_text().splitlines():
+        package = line.strip()
+        if not package or package.startswith('#'):
+            continue
+        if package.startswith('file://'):
+            package = Path(package).name
+        elif package.startswith('-e') and '#egg=' in package:
+            match = re.search(r'#egg=(\S+)', package)
+            if not match:
+                print(f"ERROR: Missing package name after #egg= in {path}")
+                sys.exit(1)
+            package = match.group(1)
+        packages.append(package)
+    if 'pyserial' not in packages:
+        print(f"WARNING: Missing required package pyserial in {path}")
+        sys.exit(1)
+    return packages
+
+
+def check_environment(requirements_path, report_error):
+    """Check the interpreter and install missing dependencies before importing serial."""
+    if sys.version_info[:2] < (3, 8):
+        print("ERROR: Python 3.8 or newer is required.")
+        sys.exit(1)
+
+    from importlib.metadata import version, PackageNotFoundError
+
+    missing = []
+    for package in _read_requirements(requirements_path):
+        try:
+            version(package)
+        except PackageNotFoundError:
+            missing.append(package)
+
+    if not missing:
+        return
+    command = ['pip', 'install', *missing]
+    print('Install missing requirements:', ' '.join(command))
+    try:
+        subprocess.check_call(command)
+    except subprocess.CalledProcessError as exc:
+        report_error("'pip install' execution failed.")
+        sys.exit(exc.returncode)
 
 
 class DataParser:
@@ -21,7 +76,7 @@ class DataParser:
         self.discarded = 0
         # Zero between packets, a byte count for checksum failures, or None
         # while searching for a boundary after a truncated frame.
-        self._binary_remaining = 0
+        self._binary_remaining: Optional[int] = 0
 
     def handle_byte(self, byte):
         self.feed(bytes([byte]))
@@ -39,16 +94,17 @@ class DataParser:
         """Queue packets. While waiting for a reply, recognize text only between frames."""
         self.data.extend(chunk)
         while self.data:
-            line = self._reply_line(expired) if log_reply is not None else b''
-            if line is None:
-                break
-            if line:
-                log_reply(f"Read from serial: {line.decode('ascii', errors='replace')}")
-                if line.startswith(b'# '):
-                    continue
-                # The next binary read will parse these bytes, already captured here.
-                self.early_bytes.extend(self.data)
-                return line == b'! OK'
+            if log_reply is not None:
+                line = self._reply_line(expired)
+                if line is None:
+                    break
+                if line:
+                    log_reply(f"Read from serial: {line.decode('ascii', errors='replace')}")
+                    if line.startswith(b'# '):
+                        continue
+                    # The next binary read will parse these bytes, already captured here.
+                    self.early_bytes.extend(self.data)
+                    return line == b'! OK'
             if not self._consume_binary(expired, capture=log_reply is not None):
                 break
         return None
@@ -179,6 +235,39 @@ def wait_for_connection_data(ser, timeout, log_reply):
         log_reply(f"Read from serial: {chunk.decode('ascii', errors='replace').strip()}")
         return True
     return False
+
+
+def write_cmd(ser, cmd, log_command):
+    log_command(f'Write cmd to UART: {cmd.strip()}')
+    ser.write(cmd.encode('ascii'))
+
+
+def connect_device(ser, mac_addr, logger, log_command):
+    logger.info(f'Connect to device with MAC address: {mac_addr}')
+    write_cmd(ser, f'c {mac_addr}\r\n', log_command)
+    if not wait_cmd_response(ser, 3, log_command):
+        logger.error(f'Failed to connect to device with MAC address: {mac_addr}')
+        return False
+    logger.info(f'Connected to device with MAC address: {mac_addr}')
+    try:
+        received_data = wait_for_connection_data(ser, 4, log_command)
+    except Exception as exc:
+        logger.error(f'Error reading from serial port: {exc}')
+        raise
+    if not received_data:
+        logger.error('Failed to receive any data from device')
+    return received_data
+
+
+def disconnect_device(ser, logger, log_command, *, ignore_error=False):
+    logger.info('Disconnect from device')
+    write_cmd(ser, 'd\r\n', log_command)
+    if not wait_cmd_response(ser, 3, log_command, keep_data=False):
+        if not ignore_error:
+            logger.error('Failed to disconnect from device')
+        return False
+    logger.info('Disconnected from device')
+    return True
 
 
 def _wait_for_frame(ser, parser, timeout, fd_raw):

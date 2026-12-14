@@ -15,8 +15,9 @@ from unittest.mock import MagicMock, Mock, call, patch
 import ruuvi_ble_nus_uart as uart
 
 # The script sets up file and console handlers on import.
-with (patch('logging.FileHandler', return_value=logging.NullHandler()),
-      patch('logging.StreamHandler', return_value=logging.NullHandler())):
+with ExitStack() as logging_patches:
+    logging_patches.enter_context(patch('logging.FileHandler', return_value=logging.NullHandler()))
+    logging_patches.enter_context(patch('logging.StreamHandler', return_value=logging.NullHandler()))
     import ruuvi_ble_nus_read_hist as hist
     import ruuvi_ble_nus_read_raw_log as raw_log
 
@@ -24,6 +25,7 @@ with (patch('logging.FileHandler', return_value=logging.NullHandler()),
 OK = b'! OK\r\n'
 ERROR = b'! ERROR: unavailable\r\n'
 MAC = 'DB:50:4B:2A:65:6A'
+UART_TIME = 'ruuvi_ble_nus_uart.time'
 ENV_END = bytes.fromhex('00 3A 10 FFFFFFFF FFFFFFFF')
 
 
@@ -57,6 +59,8 @@ class TimedPort:
                     yield bytes([byte])
 
     def read(self, size):
+        if size != 1:
+            raise AssertionError(f'Expected a single-byte read, got {size}')
         data = next(self.input, None)
         if data is None:
             self.now += self.timeout
@@ -318,7 +322,7 @@ class TestSerialCommands(unittest.TestCase):
         port.readline.assert_called_once()
 
     def test_command_and_first_data_timeouts(self):
-        with patch.object(uart, 'time') as clock:
+        with patch(UART_TIME) as clock:
             clock.monotonic.side_effect = [0, 1, 3]
             self.assertFalse(hist.wait_cmd_response(serial_port(replies=[b''])))
             clock.monotonic.side_effect = [0, 0, 1, 5]
@@ -332,8 +336,9 @@ class TestSerialCommands(unittest.TestCase):
 
     def test_disconnect_can_suppress_initial_error(self):
         port = serial_port(replies=[ERROR, ERROR, OK])
-        with self.assertNoLogs(hist.__name__, level='ERROR'):
+        with self.assertLogs(hist.__name__, level='INFO') as logs:
             self.assertFalse(hist.disconnect_device(port, ignore_error=True))
+        self.assertFalse(any(record.levelno >= logging.ERROR for record in logs.records))
         with self.assertLogs(hist.__name__, level='ERROR'):
             self.assertFalse(hist.disconnect_device(port))
         self.assertTrue(hist.disconnect_device(port))
@@ -346,7 +351,7 @@ class TestBinaryFrames(unittest.TestCase):
         for length in range(1, len(packet)):
             with self.subTest(length=length):
                 port = TimedPort(packet[:length], frame(b'B'), frame(b'C'))
-                with patch.object(uart, 'time', port):
+                with patch(UART_TIME, port):
                     self.assertEqual(hist.wait_binary_data(port), b'B')
                     self.assertEqual(hist.wait_binary_data(port), b'C')
 
@@ -354,27 +359,27 @@ class TestBinaryFrames(unittest.TestCase):
         for length in (0, 251, 252, 253, 254, 255):
             with self.subTest(length=length):
                 port = TimedPort(frame(bytes(length)), frame(b'next'))
-                with patch.object(uart, 'time', port):
+                with patch(UART_TIME, port):
                     self.assertEqual(hist.wait_binary_data(port), b'next')
                 self.assertEqual(port.now, 0)
 
     def test_recovery_preserves_trailing_partial_frame(self):
         # The first candidate fails just as the C frame's header arrives.
         port = TimedPort(b'$\x05', frame(b'B'), frame(b'C'))
-        with patch.object(uart, 'time', port):
+        with patch(UART_TIME, port):
             self.assertEqual(hist.wait_binary_data(port), b'B')
             self.assertEqual(hist.wait_binary_data(port), b'C')
 
     def test_corrupt_length_recovered_at_overall_deadline(self):
         port = TimedPort(b'$\xfa', frame(b'B'), frame(b'C'))
-        with patch.object(uart, 'time', port):
+        with patch(UART_TIME, port):
             self.assertEqual(raw_log.wait_binary_data(port, timeout=0.75), b'B')
             self.assertEqual(raw_log.wait_binary_data(port), b'C')
         self.assertEqual(port.now, 0.75)
 
     def test_abandoned_partial_frame_and_lone_start_marker(self):
         port = TimedPort(b'$\x10x', None, None, frame(b'next'), b'$')
-        with patch.object(uart, 'time', port):
+        with patch(UART_TIME, port):
             self.assertEqual(hist.wait_binary_data(port), b'next')
             self.assertIsNone(hist.wait_binary_data(port, timeout=1))
         self.assertEqual(port.now, 2)
@@ -398,7 +403,7 @@ class TestBinaryFrames(unittest.TestCase):
 
     def test_recover_command_reply_after_truncated_frame(self):
         port = serial_port(replies=[b'$\xfapartial' + frame(b'valid') + OK])
-        with patch.object(uart, 'time') as clock:
+        with patch(UART_TIME) as clock:
             clock.monotonic.side_effect = [0, 0, 3]
             self.assertTrue(hist.wait_cmd_response(port))
         self.assertEqual(hist.wait_binary_data(port), b'valid')
@@ -421,7 +426,7 @@ class TestBinaryFrames(unittest.TestCase):
                 early = b'$\xfa' + text + frame(b'B') + frame(b'C')
                 port = serial_port(replies=[early + OK])
                 capture = io.BytesIO()
-                with patch.object(uart, 'time') as clock:
+                with patch(UART_TIME) as clock:
                     clock.monotonic.side_effect = [0, 0, 3]
                     self.assertTrue(raw_log.wait_cmd_response(port))
                 self.assertEqual(raw_log.wait_binary_data(port, capture), b'B')
@@ -446,7 +451,7 @@ class TestBinaryFrames(unittest.TestCase):
         early = b'$\xfa# xx'
         port = serial_port(b'next', replies=[early + OK])
         capture = io.BytesIO()
-        with patch.object(uart, 'time') as clock:
+        with patch(UART_TIME) as clock:
             clock.monotonic.side_effect = [0, 0, 3]
             self.assertTrue(raw_log.wait_cmd_response(port))
         self.assertEqual(raw_log.wait_binary_data(port, capture), b'next')
@@ -538,7 +543,7 @@ class TestBinaryFrames(unittest.TestCase):
 
     def test_read_stops_at_deadline(self):
         port = TimedPort()
-        with patch.object(uart, 'time', port):
+        with patch(UART_TIME, port):
             self.assertIsNone(hist.wait_binary_data(port, timeout=2))
         self.assertEqual(port.now, 2)
 
@@ -650,7 +655,7 @@ class TestRawLog(unittest.TestCase):
         partial = b'$\x04ab'
         port = TimedPort(prefix, None, None, corrupt, good[:4], None, good[4:], partial)
         capture = io.BytesIO()
-        with patch.object(uart, 'time', port):
+        with patch(UART_TIME, port):
             self.assertEqual(raw_log.wait_binary_data(port, capture, timeout=3), b'line\n')
             self.assertIsNone(raw_log.wait_binary_data(port, capture, timeout=0.25))
         self.assertEqual(capture.getvalue(), prefix + corrupt + good + partial)
@@ -659,7 +664,7 @@ class TestRawLog(unittest.TestCase):
         wire = b'$\xfa' + frame(b'first') + frame(b'second')
         port = TimedPort(wire)
         capture = io.BytesIO()
-        with patch.object(uart, 'time', port):
+        with patch(UART_TIME, port):
             self.assertEqual(raw_log.wait_binary_data(port, capture), b'first')
             self.assertEqual(raw_log.wait_binary_data(port, capture), b'second')
         self.assertEqual(capture.getvalue(), wire)
@@ -685,17 +690,19 @@ class TestRawLog(unittest.TestCase):
         argv = ['raw_log', '--port', 'test-port', '--mac_addr', MAC, '--log']
         with TemporaryDirectory() as directory:
             prefix = Path(directory) / 'capture'
-            log = logging.Logger('test-raw-log')
-            with (patch.object(sys, 'argv', argv),
-                  patch.object(raw_log, 'parser', argparse.ArgumentParser()),
-                  patch.object(raw_log, 'cur_time_str', str(prefix)),
-                  patch.object(raw_log, 'serial', serial, create=True),
-                  patch.object(raw_log.logger, 'logger', log),
-                  patch.object(raw_log, 'wait_binary_data', return_value=None)):
+            log = raw_log.logger.logger
+            original_handlers = set(log.handlers)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(sys, 'argv', argv))
+                stack.enter_context(patch.object(raw_log, 'parser', argparse.ArgumentParser()))
+                stack.enter_context(patch.object(raw_log, 'cur_time_str', str(prefix)))
+                stack.enter_context(patch.object(raw_log, 'serial', serial, create=True))
+                stack.enter_context(patch.object(raw_log, 'wait_binary_data', return_value=None))
                 try:
                     raw_log.main()
                 finally:
-                    for handler in log.handlers:
+                    for handler in set(log.handlers) - original_handlers:
+                        log.removeHandler(handler)
                         handler.close()
             self.assertIn('Timeout waiting for binary data', Path(f'{prefix}_raw_log_script.log').read_text())
             self.assertEqual(Path(f'{prefix}_raw_log.raw').read_bytes(), b'')
@@ -714,10 +721,12 @@ class TestRawLog(unittest.TestCase):
         port = serial_port(replies=[ERROR])
         serial = MagicMock()
         serial.Serial.return_value.__enter__.return_value = port
-        with (patch.object(sys, 'argv', ['raw_log', '--port', 'test-port', '--mac_addr', MAC]),
-              patch.object(raw_log, 'parser', argparse.ArgumentParser()),
-              patch.object(raw_log, 'serial', serial, create=True),
-              patch.object(raw_log, 'send_reboot_cmd_and_wait')):
+        argv = ['raw_log', '--port', 'test-port', '--mac_addr', MAC]
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sys, 'argv', argv))
+            stack.enter_context(patch.object(raw_log, 'parser', argparse.ArgumentParser()))
+            stack.enter_context(patch.object(raw_log, 'serial', serial, create=True))
+            stack.enter_context(patch.object(raw_log, 'send_reboot_cmd_and_wait'))
             raw_log.main()
         port.write.assert_called_once_with(f'c {MAC}\r\n'.encode())
         serial.Serial.return_value.__exit__.assert_called_once()
@@ -729,10 +738,10 @@ class TestRawLog(unittest.TestCase):
         connect_port = serial_port(replies=[OK, OSError('closed')])
         with self.assertRaises(OSError):
             raw_log.connect_device(connect_port, MAC)
-        with patch.object(raw_log, 'time') as clock:
+        with patch('ruuvi_ble_nus_read_raw_log.time') as clock:
             clock.monotonic.side_effect = [0, 4]
             self.assertFalse(raw_log.send_reboot_cmd_and_wait(serial_port()))
-        with patch.object(uart, 'time') as clock:
+        with patch(UART_TIME) as clock:
             clock.monotonic.side_effect = [0, 0, 0, 5]
             self.assertFalse(raw_log.connect_device(serial_port(), MAC))
 
@@ -753,9 +762,10 @@ class TestCommandLine(unittest.TestCase):
         argv = ['read_hist', '--port', 'test-port', '--mac_addr', MAC, *args]
         self.serial.Serial.return_value.__enter__.return_value = port
         # The CLI creates its parser at import time and imports serial only on startup.
-        with (patch.object(sys, 'argv', argv),
-              patch.object(hist, 'parser', argparse.ArgumentParser()),
-              patch.object(hist, 'serial', self.serial, create=True)):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sys, 'argv', argv))
+            stack.enter_context(patch.object(hist, 'parser', argparse.ArgumentParser()))
+            stack.enter_context(patch.object(hist, 'serial', self.serial, create=True))
             hist.main()
 
     def test_default_options_and_connection_lifecycle(self):
@@ -771,10 +781,10 @@ class TestCommandLine(unittest.TestCase):
 
     def test_air_options_and_disconnect_after_read_failure(self):
         port = serial_port(replies=[OK, OK, b'$ E1\r\n', OK])
-        with (patch.object(hist, 'read_hist_data', side_effect=OSError('read failed')) as read,
-              self.assertRaisesRegex(OSError, 'read failed')):
-            self.run_main(port, '--req', 'airq', '--multi', '--raw', '--utc',
-                          '--cur_time', '1700000000', '--time_interval', '3600')
+        with patch.object(hist, 'read_hist_data', side_effect=OSError('read failed')) as read:
+            with self.assertRaisesRegex(OSError, 'read failed'):
+                self.run_main(port, '--req', 'airq', '--multi', '--raw', '--utc',
+                              '--cur_time', '1700000000', '--time_interval', '3600')
         read.assert_called_once_with(port, 'airq', True, 1700000000, 3600, True, True)
         port.write.assert_called_with(b'd\r\n')
         self.serial.Serial.return_value.__exit__.assert_called_once()
@@ -803,8 +813,6 @@ class TestEnvironment(unittest.TestCase):
         self.addCleanup(stack.close)
         directory = stack.enter_context(TemporaryDirectory())
         self.requirements = Path(directory) / 'requirements.txt'
-        script = self.requirements.with_name('read_hist.py')
-        stack.enter_context(patch.object(self.module, '__file__', str(script)))
         self.install = stack.enter_context(patch.object(subprocess, 'check_call'))
         self.version = stack.enter_context(patch('importlib.metadata.version', return_value='1.0'))
 
@@ -812,36 +820,45 @@ class TestEnvironment(unittest.TestCase):
         for version in ((2, 7), (3, 7)):
             with self.subTest(version=version), patch.object(sys, 'version_info', version):
                 with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as error:
-                    self.module.check_environment()
+                    self.module.check_environment(self.requirements)
                 self.assertEqual(error.exception.code, 1)
         self.install.assert_not_called()
 
     def test_default_requirements_without_file(self):
-        self.module.check_environment()
+        self.module.check_environment(self.requirements)
         self.version.assert_called_once_with('pyserial')
         self.install.assert_not_called()
 
     def test_requirements_file_must_include_pyserial(self):
         self.requirements.write_text('other-package\n')
         with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as error:
-            self.module.check_environment()
+            self.module.check_environment(self.requirements)
         self.assertEqual(error.exception.code, 1)
         self.assertIn('pyserial', output.getvalue())
         self.install.assert_not_called()
 
     def test_install_only_missing_packages(self):
-        self.requirements.write_text('pyserial\n\nfile:///tmp/local-package\n-e git+https://example.org/#egg=extra\n')
+        self.requirements.write_text('pyserial\n\n# Local packages\nfile:///tmp/local-package\n'
+                                     '-e git+https://example.org/#egg=extra\n')
         self.version.side_effect = ['1.0', PackageNotFoundError, PackageNotFoundError]
         with redirect_stdout(io.StringIO()):
-            self.module.check_environment()
+            self.module.check_environment(self.requirements)
         self.install.assert_called_once_with(['pip', 'install', 'local-package', 'extra'])
+
+    def test_editable_requirement_needs_a_package_name(self):
+        self.requirements.write_text('pyserial\n-e git+https://example.org/#egg=\n')
+        with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as error:
+            self.module.check_environment(self.requirements)
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn('#egg=', output.getvalue())
+        self.install.assert_not_called()
 
     def test_install_failure_reports_error_and_exits_with_pip_status(self):
         self.version.side_effect = PackageNotFoundError
         self.install.side_effect = subprocess.CalledProcessError(7, 'pip')
-        with (redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors,
-              self.assertRaises(SystemExit) as error):
-            self.module.check_environment()
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            with self.assertRaises(SystemExit) as error:
+                self.module.check_environment(self.requirements)
         self.assertEqual(error.exception.code, 7)
         self.assertIn('pip install', errors.getvalue())
 
