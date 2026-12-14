@@ -114,6 +114,21 @@ class HistoryCsvTestCase(unittest.TestCase):
 
 
 class TestEnvironmentalHistory(HistoryCsvTestCase):
+    def test_full_history_logs_and_exports_the_merged_record_count(self):
+        # A full Tag download can wrap from a newer block to an older one.
+        readings = [
+            bytes.fromhex('00 30 10 00000514 000008AC'),
+            bytes.fromhex('00 30 10 000003E8 000008A2'),
+            bytes.fromhex('00 31 10 000003E8 000015E0'),
+        ]
+        for packets, timestamps in (([], []), (readings, ['1000', '1300'])):
+            with self.subTest(timestamps=timestamps):
+                port = serial_port(*packets, ENV_END)
+                with self.assertLogs(hist.__name__, level='INFO') as logs:
+                    self.assertTrue(hist.read_hist_data(port, 'env', False, 1600, None))
+                self.assertIn(f'Exporting {len(timestamps)} Tag records', '\n'.join(logs.output))
+                self.assertEqual([row['unix_time'] for row in read_csv(self.csv_path)], timestamps)
+
     def test_old_end_marker_from_mode_switch_does_not_end_new_history(self):
         measurement = frame(bytes.fromhex('00 30 10 5D6740ED FFFFF8AC'))
         port = serial_port(ENV_END, replies=[frame(ENV_END) + OK, measurement + OK])
@@ -172,7 +187,7 @@ class TestEnvironmentalHistory(HistoryCsvTestCase):
 
         # The Tag can omit the first sample after the requested start. Ask
         # for an earlier start, then trim the returned data to the user's hour.
-        port = serial_port(temperature(2000), temperature(2301), temperature(5600),
+        port = serial_port(temperature(2301), temperature(2000), temperature(5600),
                            temperature(5601), ENV_END, replies=[OK, frame(temperature(1699)), OK])
         self.assertTrue(hist.read_hist_data(port, 'env', False, 5600, 3600))
         port.write.assert_called_with(b'w 3a 00 11 00 00 15 E0 00 00 05 78\r\n')
@@ -394,6 +409,15 @@ class TestSerialCommands(unittest.TestCase):
         self.assertFalse(hist.connect_device(port, MAC))
         port.readline.assert_called_once()
 
+    def test_disconnect_notification_after_ack_is_not_connection_data(self):
+        disconnected = b'# DISCONNECTED\r\n'
+        for reader in (hist, raw_log):
+            for replies in ([OK, disconnected], [OK + disconnected]):
+                with self.subTest(reader=reader.__name__, replies=replies):
+                    port = serial_port(replies=replies)
+                    self.assertFalse(reader.connect_device(port, MAC))
+                    port.write.assert_called_once_with(f'c {MAC}\r\n'.encode())
+
     def test_command_and_first_data_timeouts(self):
         with patch(UART_TIME) as clock:
             clock.monotonic.side_effect = [0, 1, 3]
@@ -566,6 +590,47 @@ class TestBinaryFrames(unittest.TestCase):
             for damaged in damaged_frames(payload):
                 with self.subTest(damaged=damaged):
                     self.assert_recovered_before_ack(damaged + frame(b'B') + frame(b'C'))
+
+    def test_corrupt_length_does_not_confirm_embedded_ack_before_real_error(self):
+        damaged = bytearray(frame(OK))
+        damaged[1] = 2
+        parser = uart.DataParser()
+        logs = []
+        for chunk in io.BytesIO(damaged + ERROR):
+            self.assertIsNone(parser.feed(chunk, log_reply=logs.append))
+        self.assertEqual(logs, [])
+        self.assertIs(parser.feed(expired=True, log_reply=logs.append), False)
+        self.assertEqual(logs, ['Read from serial: ! ERROR: unavailable'])
+        self.assertEqual(parser.early_bytes, damaged)
+
+    def test_dollar_checksum_after_embedded_reply_is_not_a_partial_frame(self):
+        # Each payload sums to '$'. The remaining CR/LF can look like a
+        # length of 13 followed by the first byte of another packet.
+        for payload in (b'2' + OK, b'd' + ERROR):
+            damaged = bytearray(frame(payload))
+            damaged[1] ^= 4
+            self.assertEqual(damaged[-3:], b'$\r\n')
+            for tail in (b'', frame(b'B') + frame(b'C')):
+                with self.subTest(payload=payload, tail=tail):
+                    parser = uart.DataParser()
+                    logs = []
+                    for chunk in io.BytesIO(damaged + tail):
+                        self.assertIsNone(parser.feed(chunk, log_reply=logs.append))
+                    self.assertIsNone(parser.feed(expired=True, log_reply=logs.append))
+                    self.assertEqual(logs, [])
+                    self.assertEqual(parser.early_bytes, damaged + tail)
+                    self.assertEqual(b''.join(parser.frames), tail)
+
+    def test_real_partial_frame_starting_with_dollar_cr_lf_survives_expiry(self):
+        prefix = b'$\x04# xx'
+        packet = frame(b'\n' + b'a' * 12)
+        self.assertEqual(packet[:3], b'$\r\n')
+        port = serial_port(replies=[prefix + OK + packet[:3]])
+        port.read.side_effect = (bytes([b]) for b in packet[3:])
+        capture = io.BytesIO()
+        self.assertTrue(wait_for_reply(raw_log, port, 1))
+        self.assertEqual(raw_log.wait_binary_data(port, capture), packet[2:-3])
+        self.assertEqual(capture.getvalue(), prefix + packet)
 
     def test_embedded_line_boundary_does_not_restore_command_parsing(self):
         # The bad length puts the first CR/LF exactly at the expected frame end.
@@ -1010,12 +1075,12 @@ class TestCommandLine(unittest.TestCase):
             stack.enter_context(patch.object(sys, 'argv', argv))
             stack.enter_context(patch.object(hist, 'parser', argparse.ArgumentParser()))
             stack.enter_context(patch.object(hist, 'serial', self.serial, create=True))
-            hist.main()
+            return hist.main()
 
     def test_default_options_and_connection_lifecycle(self):
         port = serial_port(replies=[ERROR, OK, b'$ 05\r\n', OK])
         with patch.object(hist, 'read_hist_data') as read:
-            self.run_main(port, '--req', 'env')
+            self.assertEqual(self.run_main(port, '--req', 'env'), 0)
         self.serial.Serial.assert_called_once_with('test-port', baudrate=115200, timeout=1)
         self.serial.Serial.return_value.__exit__.assert_called_once()
         port.reset_input_buffer.assert_called_once()
@@ -1036,8 +1101,13 @@ class TestCommandLine(unittest.TestCase):
     def test_connection_failure_skips_history(self):
         port = serial_port(replies=[OK, ERROR])
         with patch.object(hist, 'read_hist_data') as read:
-            self.run_main(port, '--req', 'env')
+            self.assertEqual(self.run_main(port, '--req', 'env'), 1)
         read.assert_not_called()
+
+    def test_failed_history_read_disconnects_and_returns_failure(self):
+        port = serial_port(replies=[ERROR, OK, b'$ E1\r\n', OK, ERROR, OK])
+        self.assertEqual(self.run_main(port, '--req', 'airq', '--multi'), 1)
+        port.write.assert_called_with(b'd\r\n')
 
     def test_reject_invalid_arguments_before_opening_port(self):
         for args in ((), ('--req', 'invalid'), ('--req', 'airq', '--cur_time', 'today')):

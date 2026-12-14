@@ -12,6 +12,7 @@ from typing import Optional
 
 # uart_tx_writeln_buf_binary() uses a 255-byte buffer, including $/length/checksum/CR/LF.
 MAX_PAYLOAD = 250
+FRAME_OVERHEAD = 5  # $, length, checksum, CR, LF
 POLL_TIMEOUT = 0.5
 FRAME_IDLE_TIMEOUT = 1.0
 
@@ -85,7 +86,7 @@ class DataParser:
         self.discarded = 0
         self._binary_remaining = 0
         # Offsets refer to early_bytes, which keeps tentative text in wire order.
-        self._recovery_end = 0
+        self._recovery_window = range(0)
         self._pending_lines = []
         self._reply_index: Optional[int] = None
 
@@ -127,7 +128,7 @@ class DataParser:
             if not line:
                 if not self._consume_binary(expired, capture=log_reply is not None):
                     break
-            elif len(self.early_bytes) < self._recovery_end:
+            elif len(self.early_bytes) in self._recovery_window:
                 self._remember_line(line)
             elif log_reply is not None and line.startswith(b'# '):
                 _log_serial_input(log_reply, line)
@@ -165,7 +166,7 @@ class DataParser:
         line = data[:end]
         if line.strip() != b'! OK' and not line.startswith((b'# ', b'! ERROR')):
             return b''
-        if len(self.early_bytes) < self._recovery_end:
+        if len(self.early_bytes) in self._recovery_window:
             if not self._possible_reply(line):
                 return b''
             self._binary_remaining = 0
@@ -195,9 +196,10 @@ class DataParser:
             # Advance one byte at a time so we can still find a frame inside
             # the rejected candidate without interpreting its payload as text.
             if capture and data.startswith(b'$'):
-                # The length itself may be corrupt. Even a good nested
-                # frame cannot prove that the outer packet has ended.
-                self._recovery_end = len(self.early_bytes) + MAX_PAYLOAD + 5
+                # Every rejected header starts recovery, even if neither the
+                # checksum nor the terminator matches the declared length.
+                start = len(self.early_bytes)
+                self._recovery_window = range(start, start + MAX_PAYLOAD + FRAME_OVERHEAD)
             self.discarded += 1
             consumed = 1
         # A recovered frame may end before the rejected outer packet does.
@@ -208,9 +210,18 @@ class DataParser:
         return True
 
     def _preserve_partial_frame(self):
+        if self._reply_index is None:
+            return False
+        # A damaged length can leave the original checksum and CR/LF
+        # immediately after an embedded reply. If that checksum is '$',
+        # verify it against the captured payload before treating it as a header.
+        if self.data.startswith(b'$\r\n') and len(self.early_bytes) + 2 in self._recovery_window:
+            payload = self.early_bytes[self._recovery_window.start + 2:]
+            if (sum(payload) & 0xFF) == ord('$'):
+                return False
         # Keep the prefix after a tentative reply unless a later command
         # could be hidden inside another truncated frame.
-        return self._reply_index is not None and b'! OK\r\n' not in self.data and b'! ERROR' not in self.data
+        return b'! OK\r\n' not in self.data and b'! ERROR' not in self.data
 
     def _check_frame(self):
         """Mark binary bytes and return the valid frame size, zero for invalid or None for incomplete."""
@@ -221,17 +232,20 @@ class DataParser:
             return None
         if not 1 <= data[1] <= MAX_PAYLOAD:
             return 0
-        size = data[1] + 5
+        size = data[1] + FRAME_OVERHEAD
         if len(data) < size:
             return None
         terminated = data[size - 2:size] == b'\r\n'
         checksum_ok = (sum(data[2:size - 3]) & 0xFF) == data[size - 3]
+        if terminated and checksum_ok:
+            return size
         if terminated or checksum_ok:
             # With a missing terminator, only the bytes through the checksum
             # are known to be binary. A real reply may start immediately after it.
             binary_size = size if terminated else size - 2
             self._binary_remaining = max(self._binary_remaining, binary_size)
-        return size if terminated and checksum_ok else 0
+        # _consume_binary starts recovery independently of this known span.
+        return 0
 
 
 def reset_parser(ser):
@@ -275,6 +289,9 @@ def wait_for_connection_data(ser, timeout, log_reply):
     """Wait for text or binary input without consuming the first frame."""
     parser = _parser_for(ser)
     # Frames can precede the ACK, and the ACK read can include trailing data.
+    if parser.data.strip() == b'# DISCONNECTED':
+        _log_serial_input(log_reply, parser.data)
+        return False
     if parser.frames or parser.data.strip():
         return True
 
@@ -283,10 +300,12 @@ def wait_for_connection_data(ser, timeout, log_reply):
         chunk = ser.readline()
         if not chunk.strip():
             continue
+        _log_serial_input(log_reply, chunk)
+        if chunk.strip() == b'# DISCONNECTED':
+            return False
         # A line may be a text notification or only part of a binary packet.
         parser.early_bytes.extend(chunk)
         parser.feed(chunk)
-        _log_serial_input(log_reply, chunk)
         return True
     return False
 

@@ -639,10 +639,13 @@ def read_hist_data_env(ser, req, cur_time, time_start, store_raw=False, use_utc=
 
     timestamp_finish = time.monotonic()
     logger.info(f'Read {packet_cnt} packets in {timestamp_finish - timestamp_start} seconds')
-    records = records_dict.values()
+    # Tags can send blocks out of order. Sort after merging all measurements
+    # so the count and CSV use the same chronological list.
+    timestamps = sorted(records_dict)
     if time_start > 0:
         logger.info(f'Export Tag records from {time_start} to {cur_time} inclusive')
-        records = [record for record in records if time_start <= record.timestamp <= cur_time]
+        timestamps = [ts for ts in timestamps if time_start <= ts <= cur_time]
+    records = [records_dict[ts] for ts in timestamps]
     logger.info(f'Exporting {len(records)} Tag records')
     _save_history_csv(records, ['temperature', 'humidity', 'pressure'], store_raw, use_utc)
     return True
@@ -682,12 +685,13 @@ def main():
     with serial.Serial(args.port, baudrate=115200, timeout=1) as ser:
         disconnect_device(ser, ignore_error=True)
         uart.reset_input_buffer(ser)
-        if connect_device(ser, args.mac_addr):
-            try:
-                read_hist_data(ser, args.req, args.multi, args.cur_time, args.time_interval, args.raw, args.utc)
-            finally:
-                disconnect_device(ser)
-    pass
+        if not connect_device(ser, args.mac_addr):
+            return 1
+        try:
+            exported = read_hist_data(ser, args.req, args.multi, args.cur_time, args.time_interval, args.raw, args.utc)
+        finally:
+            disconnect_device(ser)
+        return 0 if exported else 1
 
 
 def check_environment(requirements_path=REQUIREMENTS_PATH):
@@ -698,4 +702,4 @@ if __name__ == "__main__":
     check_environment()
     import serial
 
-    main()
+    sys.exit(main())
