@@ -14,6 +14,7 @@ from typing import Optional
 MAX_PAYLOAD = 250
 POLL_TIMEOUT = 0.5
 FRAME_IDLE_TIMEOUT = 1.0
+ACK = b'! OK\r\n'
 
 
 def _read_requirements(path):
@@ -74,7 +75,7 @@ class DataParser:
         self.frames = deque()
         self.early_bytes = bytearray()
         self.discarded = 0
-        # Zero between packets, a byte count for checksum failures, or None
+        # Zero between packets, a byte count for known binary data, or None
         # while searching for a boundary after a truncated frame.
         self._binary_remaining: Optional[int] = 0
 
@@ -112,8 +113,10 @@ class DataParser:
     def _reply_line(self, expired):
         """Consume a reply or status line. Return None for partial text, b'' for binary."""
         data = self.data
-        if self._binary_remaining or not data.startswith((b'!', b'#')):
+        if not data.startswith((b'!', b'#')):
             return b''
+        if self._binary_remaining:
+            return self._overlapping_ack(expired)
         end = data.find(b'\n') + 1
         if not end and not expired:
             return None
@@ -125,6 +128,19 @@ class DataParser:
             return b''
         del data[:end]
         return line
+
+    def _overlapping_ack(self, expired):
+        # A truncated frame can borrow bytes from the ACK as its checksum or
+        # terminator. Keep an ambiguous suffix pending until more input arrives.
+        if not ACK.startswith(self.data):
+            return b''
+        if not expired:
+            return None
+        if self.data != ACK:
+            return b''
+        self._binary_remaining = 0
+        self.data.clear()
+        return ACK.rstrip()
 
     def _is_recovery_reply(self, line):
         # A truncated packet can run directly into the reply. Ignore status
@@ -140,31 +156,29 @@ class DataParser:
         # A valid payload can itself contain '$', CR/LF or even a whole frame.
         # Do not resynchronize until the outer frame fails or expires.
         data = self.data
-        size = self._frame_size()
+        size = self._check_frame()
         if size is None and not expired:
             return False
-        if size and (sum(data[2:size - 3]) & 0xFF) == data[size - 3]:
+        if size:
             self.frames.append(data[:size])
             consumed = size
-            self._binary_remaining = 0
         else:
             # Advance one byte at a time so we can still find a frame inside
             # the rejected candidate without interpreting its payload as text.
-            if size:
-                self._binary_remaining = max(size, self._binary_remaining or 0)
-            elif data.startswith(b'$') and self._binary_remaining == 0:
+            if data.startswith(b'$') and self._binary_remaining == 0:
                 self._binary_remaining = None
-            if self._binary_remaining:
-                self._binary_remaining -= 1
             self.discarded += 1
             consumed = 1
+        # A recovered frame may end before the rejected outer packet does.
+        if self._binary_remaining:
+            self._binary_remaining -= consumed
         if capture:
             self.early_bytes.extend(data[:consumed])
         del data[:consumed]
         return True
 
-    def _frame_size(self):
-        """Check framing before the checksum. Return zero for invalid, None for incomplete."""
+    def _check_frame(self):
+        """Mark binary bytes and return the valid frame size, zero for invalid or None for incomplete."""
         data = self.data
         if data[0] != ord('$'):
             return 0
@@ -175,9 +189,14 @@ class DataParser:
         size = data[1] + 5
         if len(data) < size:
             return None
-        if data[size - 2:size] != b'\r\n':
-            return 0
-        return size
+        terminated = data[size - 2:size] == b'\r\n'
+        checksum_ok = (sum(data[2:size - 3]) & 0xFF) == data[size - 3]
+        if terminated or checksum_ok:
+            # With a missing terminator, only the bytes through the checksum
+            # are known to be binary. A real reply may start immediately after it.
+            binary_size = size if terminated else size - 2
+            self._binary_remaining = max(self._binary_remaining or 0, binary_size)
+        return size if terminated and checksum_ok else 0
 
 
 def reset_parser(ser):
