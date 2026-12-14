@@ -199,6 +199,18 @@ class TestEnvironmentalHistory(HistoryCsvTestCase):
         port.write.assert_called_with(b'w 3a 00 11 00 00 0E 74 00 00 00 00\r\n')
         self.assertEqual(read_csv(self.csv_path), [])
 
+    def test_tag_window_starting_at_epoch_still_honors_end_time(self):
+        timestamps = [0, 1, 3600, 3601]
+        packets = [b'\x00\x30\x10' + ts.to_bytes(4, 'big') + bytes(4) for ts in timestamps]
+        for interval, expected in ((3600, [0, 1, 3600]), (4000, [0, 1, 3600]),
+                                   (0, [3600]), (None, timestamps)):
+            with self.subTest(interval=interval):
+                port = serial_port(*packets, ENV_END)
+                self.assertTrue(hist.read_hist_data(port, 'env', False, 3600, interval))
+                if interval != 0:
+                    port.write.assert_called_with(b'w 3a 00 11 00 00 0E 10 00 00 00 00\r\n')
+                self.assertEqual([int(row['unix_time']) for row in read_csv(self.csv_path)], expected)
+
     def test_raw_csv_uses_local_time_and_default_request_range(self):
         port = serial_port(bytes.fromhex('00 30 10 5D6740ED FFFFF8AC'), ENV_END)
         with patch.object(hist.time, 'time', return_value=0x5D6740ED):

@@ -599,11 +599,11 @@ def read_hist_data_airq(ser, req, flag_multi, cur_time, time_start, store_raw=Fa
     return True
 
 
-def read_hist_data_env(ser, req, cur_time, time_start, store_raw=False, use_utc=False):
+def read_hist_data_env(ser, req, cur_time, time_start: Optional[int], store_raw=False, use_utc=False):
     req_type = 0x3A
     # Some Tags omit the first sample after the requested start. Allow two
     # five-minute periods for that sample and clock drift, then trim the CSV.
-    request_start = max(0, time_start - TAG_HISTORY_LOOKBACK_SECONDS)
+    request_start = max(0, (time_start or 0) - TAG_HISTORY_LOOKBACK_SECONDS)
     write_cmd_read_hist(ser, req_type, False, cur_time, request_start)
     if not wait_cmd_response(ser, timeout=10):
         logger.error(f"Failed to read historical data for {req}")
@@ -642,7 +642,7 @@ def read_hist_data_env(ser, req, cur_time, time_start, store_raw=False, use_utc=
     # Tags can send blocks out of order. Sort after merging all measurements
     # so the count and CSV use the same chronological list.
     timestamps = sorted(records_dict)
-    if time_start > 0:
+    if time_start is not None:
         logger.info(f'Export Tag records from {time_start} to {cur_time} inclusive')
         timestamps = [ts for ts in timestamps if time_start <= ts <= cur_time]
     records = [records_dict[ts] for ts in timestamps]
@@ -662,13 +662,12 @@ def read_hist_data(ser, req, flag_multi, cur_time, time_interval, store_raw=Fals
 
     if cur_time is None:
         cur_time = int(time.time())
-    if time_interval is None:
-        time_start = 0
-    else:
-        time_start = cur_time - time_interval
+    # Only an omitted interval requests full history. A bounded window may
+    # start at the Unix epoch, which is also encoded as zero on the wire.
+    time_start = None if time_interval is None else max(0, cur_time - time_interval)
 
     if req == REQ_TYPE_AIRQ:
-        return read_hist_data_airq(ser, req, flag_multi, cur_time, time_start, store_raw, use_utc)
+        return read_hist_data_airq(ser, req, flag_multi, cur_time, time_start or 0, store_raw, use_utc)
     elif req == REQ_TYPE_ENV:
         if flag_multi:
             raise ValueError(f"Multi-mode is not supported for request type: {req}")
