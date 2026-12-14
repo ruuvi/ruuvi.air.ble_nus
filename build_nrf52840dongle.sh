@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+set -x -e
+
 cur_dir=$(basename "$PWD")
 
 west build -b nrf52840dongle/nrf52840 -d build_nrf52840dongle . -DOVERLAY_CONFIG=prj_cdc.conf -DDTC_OVERLAY_FILE="usb.overlay"

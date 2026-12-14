@@ -154,7 +154,7 @@ jobs:
       - name: Prepare derived env
         run: |
           echo "SCRIPT_PATH=./${SCRIPT_NAME}.sh" >> "$GITHUB_ENV"
-          echo "BUILD_DIR_NAME=${SCRIPT_NAME}" >> "$GITHUB_ENV"
+          echo "FIRMWARE_PATH=${PROJECT_DIR}/${SCRIPT_NAME}/${PROJECT_DIR}/zephyr/zephyr.hex" >> "$GITHUB_ENV"
 
       - name: Build inside Docker container (reusing cached .nrfutil and ncs)
         env:
@@ -181,7 +181,6 @@ jobs:
             -e NCS_VERSION="${NCS_VERSION}" \
             -e PROJECT_DIR="${PROJECT_DIR}" \
             -e SCRIPT_PATH="${SCRIPT_PATH}" \
-            -e BUILD_DIR_NAME="${BUILD_DIR_NAME}" \
             "${IMAGE_REF}" \
             bash -lc '
               set -xeuo pipefail
@@ -194,17 +193,24 @@ jobs:
               cd $HOME/ncs/${NCS_VERSION}/${PROJECT_DIR}
 
               echo ">>> Running build script: ${SCRIPT_PATH}"
-              ./build_nrf52840dk.sh
+              "$SCRIPT_PATH"
             '
 
           mv "$HOME/ncs/${{ env.NCS_VERSION }}/${{ env.PROJECT_DIR }}" "$GITHUB_WORKSPACE/${PROJECT_DIR}"
+
+      - name: Verify firmware artifact
+        run: |
+          if [[ ! -f "$FIRMWARE_PATH" || ! -s "$FIRMWARE_PATH" ]]; then
+            echo "::error::Missing or empty firmware file $FIRMWARE_PATH"
+            exit 1
+          fi
 
       - name: Upload artifacts for nRF52840-DK
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ruuvi.air.ble_nus for nRF52840-DK
           path: |
-            ${{ env.PROJECT_DIR }}/${{ env.BUILD_DIR_NAME }}/${{ env.PROJECT_DIR }}/zephyr/zephyr.hex
+            ${{ env.FIRMWARE_PATH }}
             ${{ env.PROJECT_DIR }}/scripts/ruuvi_ble_nus_read_hist.py
             ${{ env.PROJECT_DIR }}/scripts/ruuvi_ble_nus_read_raw_log.py
             ${{ env.PROJECT_DIR }}/scripts/requirements.txt
