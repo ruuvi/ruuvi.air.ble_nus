@@ -93,6 +93,10 @@ def air_packet(*records, multi=False):
     return header + b''.join(records)
 
 
+def air_record(timestamp, sequence=0):
+    return timestamp.to_bytes(4, 'big') + b'\xe1' + bytes(24) + sequence.to_bytes(3, 'big') + bytes(6)
+
+
 def read_csv(path):
     with path.open(newline='') as output:
         return list(csv.DictReader(output))
@@ -155,12 +159,30 @@ class TestEnvironmentalHistory(HistoryCsvTestCase):
         )
         self.assertTrue(hist.read_hist_data(port, 'env', False, 0x5D674500, 3600, use_utc=True))
         self.assertEqual(port.write.call_args_list, [
-            call(b'b\r\n'), call(b'w 3a 00 11 5D 67 45 00 5D 67 36 F0\r\n')])
+            call(b'b\r\n'), call(b'w 3a 00 11 5D 67 45 00 5D 67 34 98\r\n')])
         rows = read_csv(self.csv_path)
         self.assertEqual([int(row['unix_time']) for row in rows], [0x5D6740ED, 0x5D674219, 0x5D674345])
         self.assertEqual(rows[0]['local_time'], '2019-08-29 03:05:17+00:00')
         self.assertEqual([(row['temperature'], row['humidity'], row['pressure']) for row in rows], [
             ('-18.76', '50.0', '101325.0'), ('', '0.0', ''), ('0.0', '', '')])
+
+    def test_tag_interval_includes_both_boundaries_and_excludes_extra_samples(self):
+        def temperature(timestamp):
+            return b'\x00\x30\x10' + timestamp.to_bytes(4, 'big') + bytes(4)
+
+        # The Tag can omit the first sample after the requested start. Ask
+        # for an earlier start, then trim the returned data to the user's hour.
+        port = serial_port(temperature(2000), temperature(2301), temperature(5600),
+                           temperature(5601), ENV_END, replies=[OK, frame(temperature(1699)), OK])
+        self.assertTrue(hist.read_hist_data(port, 'env', False, 5600, 3600))
+        port.write.assert_called_with(b'w 3a 00 11 00 00 15 E0 00 00 05 78\r\n')
+        self.assertEqual([int(row['unix_time']) for row in read_csv(self.csv_path)], [2000, 2301, 5600])
+
+    def test_tag_interval_near_epoch_does_not_wrap_the_request_start(self):
+        port = serial_port(ENV_END)
+        self.assertTrue(hist.read_hist_data(port, 'env', False, 3700, 3600))
+        port.write.assert_called_with(b'w 3a 00 11 00 00 0E 74 00 00 00 00\r\n')
+        self.assertEqual(read_csv(self.csv_path), [])
 
     def test_raw_csv_uses_local_time_and_default_request_range(self):
         port = serial_port(bytes.fromhex('00 30 10 5D6740ED FFFFF8AC'), ENV_END)
@@ -187,14 +209,11 @@ class TestAirHistory(HistoryCsvTestCase):
         return read_csv(self.csv_path)
 
     def test_multi_packet_gap_and_live_data(self):
-        def record(timestamp):
-            return timestamp.to_bytes(4, 'big') + b'\xe1' + bytes(33)
-
         port = serial_port(
-            air_packet(record(1000), record(1300), multi=True),
+            air_packet(air_record(1000), air_record(1300), multi=True),
             b'\xe1' + bytes(33),
-            air_packet(record(1605), multi=True),  # Five seconds of drift is allowed.
-            air_packet(record(2205), multi=True),
+            air_packet(air_record(1605), multi=True),
+            air_packet(air_record(2205), multi=True),
             air_packet(multi=True),
         )
         with self.assertLogs(hist.__name__, level='WARNING') as logs:
@@ -205,6 +224,31 @@ class TestAirHistory(HistoryCsvTestCase):
         rows = read_csv(self.csv_path)
         self.assertEqual([int(row['unix_time']) for row in rows], [1000, 1300, 1605, 2205])
         self.assertEqual(rows[0]['local_time'], str(datetime.fromtimestamp(1000)))
+
+    def test_air_sampling_drift_and_sequence_reset_do_not_imply_record_loss(self):
+        # Live Air history advanced about 303 seconds per sample, with six samples per packet.
+        records = [air_record(1000 + i * 303, 300 * (i + 1)) for i in range(7)]
+        port = serial_port(
+            air_packet(*records[:6], multi=True),
+            air_packet(records[6], air_record(3250, 300), multi=True),
+            air_packet(multi=True),
+        )
+        with self.assertLogs(hist.__name__, level='INFO') as logs:
+            self.assertTrue(hist.read_hist_data(port, 'airq', True, 3300, None))
+        self.assertFalse([r for r in logs.records if r.levelno >= logging.WARNING])
+        self.assertIn('Air sequence number decreased from 2100 to 300 after 432 s', '\n'.join(logs.output))
+        self.assertIn('Estimated missing Air records: 0', logs.output[-2])
+        self.assertEqual(len(read_csv(self.csv_path)), 8)
+
+    def test_air_gap_inside_packet_and_out_of_order_timestamps(self):
+        records = [air_record(t) for t in (1000, 1909, 1909, 1606, 1909)]
+        with self.assertLogs(hist.__name__, level='INFO') as logs:
+            rows = self.export(*records)
+        warnings = [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+        self.assertEqual(len(warnings), 3)
+        self.assertIn('expected time 1300, actual time 1909', warnings[0])
+        self.assertIn('Estimated missing Air records: 2', logs.output[-2])
+        self.assertEqual([int(row['unix_time']) for row in rows], [1000, 1909, 1909, 1606, 1909])
 
     def test_signed_temperature_in_both_csv_modes(self):
         records = [bytearray.fromhex('5D6740ED E1 ' + temp) + bytes(31)
@@ -292,6 +336,18 @@ class TestSerialCommands(unittest.TestCase):
                 self.assertTrue(raw_log.connect_device(port, MAC))
                 self.assertEqual(raw_log.wait_binary_data(port, capture), b'a\nb')
                 self.assertEqual(capture.getvalue(), packet)
+
+    def test_binary_connection_data_is_logged_as_hex_without_changing_capture(self):
+        payload = b'\x00\xff\n\x1b'
+        packet = frame(payload)
+        port = serial_port(replies=[OK, packet[:5]])
+        port.read.side_effect = (bytes([b]) for b in packet[5:])
+        with self.assertLogs(raw_log.__name__, level='DEBUG') as logs:
+            self.assertTrue(raw_log.connect_device(port, MAC))
+        self.assertIn(f'Read from serial (hex): {packet[:5].hex()}', logs.output[-1])
+        capture = io.BytesIO()
+        self.assertEqual(raw_log.wait_binary_data(port, capture), payload)
+        self.assertEqual(capture.getvalue(), packet)
 
     def test_new_command_discards_queued_and_partial_input(self):
         old = frame(b'old') + OK + b'$\xfa'

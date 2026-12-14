@@ -66,6 +66,15 @@ def check_environment(requirements_path, report_error):
         sys.exit(exc.returncode)
 
 
+def _log_serial_input(log_reply, data):
+    """Keep binary bytes, including partial frames, out of text logs."""
+    text = data.rstrip(b'\r\n')
+    if all(32 <= byte < 127 for byte in text):
+        log_reply(f"Read from serial: {text.decode('ascii').strip()}")
+    else:
+        log_reply(f"Read from serial (hex): {data.hex()}")
+
+
 class DataParser:
     """Keep incomplete input and queue complete packets in wire order."""
 
@@ -101,8 +110,7 @@ class DataParser:
         reply = self._pending_lines[self._reply_index]
         response = self.early_bytes[reply].strip() == b'! OK'
         for span in self._pending_lines:
-            line = self.early_bytes[span].strip()
-            log_reply(f"Read from serial: {line.decode('ascii', errors='replace')}")
+            _log_serial_input(log_reply, self.early_bytes[span])
         for span in reversed(self._pending_lines):
             del self.early_bytes[span]
         self._clear_pending_lines()
@@ -122,7 +130,7 @@ class DataParser:
             elif len(self.early_bytes) < self._recovery_end:
                 self._remember_line(line)
             elif log_reply is not None and line.startswith(b'# '):
-                log_reply(f"Read from serial: {line.strip().decode('ascii', errors='replace')}")
+                _log_serial_input(log_reply, line)
             else:
                 self._remember_line(line)
                 return True
@@ -278,7 +286,7 @@ def wait_for_connection_data(ser, timeout, log_reply):
         # A line may be a text notification or only part of a binary packet.
         parser.early_bytes.extend(chunk)
         parser.feed(chunk)
-        log_reply(f"Read from serial: {chunk.decode('ascii', errors='replace').strip()}")
+        _log_serial_input(log_reply, chunk)
         return True
     return False
 
@@ -306,7 +314,7 @@ def connect_device(ser, mac_addr, logger, log_command):
 
 
 def disconnect_device(ser, logger, log_command, *, ignore_error=False):
-    logger.info('Disconnect from device')
+    logger.info('Initial disconnect (the adapter may already be idle)' if ignore_error else 'Disconnect from device')
     write_cmd(ser, 'd\r\n', log_command)
     if not wait_cmd_response(ser, 3, log_command, keep_data=False):
         if not ignore_error:

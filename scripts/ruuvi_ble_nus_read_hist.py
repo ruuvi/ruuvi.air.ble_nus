@@ -50,6 +50,8 @@ REQUIREMENTS_PATH = Path(__file__).with_name('requirements.txt')
 
 REQ_TYPE_AIRQ = 'airq'
 REQ_TYPE_ENV = 'env'
+AIR_HISTORY_INTERVAL_SECONDS = 300
+TAG_HISTORY_LOOKBACK_SECONDS = 600
 
 parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
 
@@ -72,8 +74,8 @@ class Logger:
 
         log_file_name = f'{cur_time_str}_read_hist.log'
         file_handler = logging.FileHandler(log_file_name)
-        # file_handler.setLevel(logging.DEBUG)
         file_handler.setLevel(logging.INFO)
+        file_handler.setFormatter(formatter)
 
         handler_out = logging.StreamHandler(sys.stdout)
         handler_out.setLevel(logging.INFO)
@@ -182,6 +184,7 @@ def wait_binary_data(ser, timeout=10) -> Optional[bytearray]:
 
 class HistRecordAirQ(object):
     LENGTH = 38
+    SEQ_NUM_UNAVAILABLE = 0xFFFFFF
 
     def __init__(self, data):
         data_hex = ' '.join([f'{x:02x}' for x in data])
@@ -252,7 +255,7 @@ class HistRecordAirQ(object):
             value(self.sound_dba_inst, 0x1FF, scale=0.2, offset=18),
             value(self.sound_dba_avg, 0x1FF, scale=0.2, offset=18),
             value(self.sound_dba_peak, 0x1FF, scale=0.2, offset=18),
-            value(self.seq_num, 0xFFFFFF),
+            value(self.seq_num, self.SEQ_NUM_UNAVAILABLE),
             self.flags,
         ]
 
@@ -535,6 +538,25 @@ def _decode_air_history(data, expected_op):
     return packet
 
 
+def _estimate_missing_air_records(previous: HistRecordAirQ, current: HistRecordAirQ) -> int:
+    elapsed = current.timestamp - previous.timestamp
+    if elapsed <= 0:
+        logger.warning(f'Non-increasing Air timestamps: {previous.timestamp} then {current.timestamp}')
+        return 0
+    if current.seq_num < previous.seq_num < HistRecordAirQ.SEQ_NUM_UNAVAILABLE:
+        logger.info(f'Air sequence number decreased from {previous.seq_num} to {current.seq_num} '
+                    f'after {elapsed} s at timestamp {current.timestamp}')
+
+    # The sampling clock drifts by a few seconds per record. Round each
+    # adjacent interval separately so drift cannot accumulate across a batch.
+    interval = AIR_HISTORY_INTERVAL_SECONDS
+    missing = max(0, (elapsed + interval // 2) // interval - 1)
+    if missing:
+        logger.warning(f'Air history gap, expected time {previous.timestamp + interval}, '
+                       f'actual time {current.timestamp}, estimated missing records: {missing}')
+    return missing
+
+
 def read_hist_data_airq(ser, req, flag_multi, cur_time, time_start, store_raw=False, use_utc=False):
     req_type = 0x3B
     expected_op = HistData.BinaryDataOp.OP_MULTI_WRITE if flag_multi else HistData.BinaryDataOp.OP_WRITE
@@ -544,10 +566,8 @@ def read_hist_data_airq(ser, req, flag_multi, cur_time, time_start, store_raw=Fa
         return False
 
     packet_cnt = 0
-    record_cnt = 0
-    records_lost_cnt = 0
+    missing = 0
     timestamp_start = time.monotonic()
-    expected_timestamp = None
     records_list: List[HistRecordAirQ] = []
     while True:
         data = wait_binary_data(ser)
@@ -563,21 +583,16 @@ def read_hist_data_airq(ser, req, flag_multi, cur_time, time_start, store_raw=Fa
         if hist_data.num_records == 0:
             logger.info(f'End of history')
             break
-        records_list.extend(hist_data.records)
-        record_cnt += len(hist_data.records)
-        first_record_timestamp = hist_data.records[0].timestamp
-        if expected_timestamp is not None and abs(expected_timestamp - first_record_timestamp) > 5:
-            lost_cnt = (first_record_timestamp - expected_timestamp) / 300
-            records_lost_cnt += lost_cnt
-            logger.warning(f'Lost records, expected time {expected_timestamp}, '
-                           f'actual time {first_record_timestamp}, lost {lost_cnt} records')
-        expected_timestamp = first_record_timestamp + 300 * hist_data.num_records
         for record in hist_data.records:
+            if records_list:
+                missing += _estimate_missing_air_records(records_list[-1], record)
+            records_list.append(record)
             logger.debug(f'Record: {record.hex()}')
             logger.debug(f'Record: {record}')
     timestamp_finish = time.monotonic()
-    logger.info(f'Read {packet_cnt} packets ({record_cnt} records) in {timestamp_finish - timestamp_start} seconds')
-    logger.info(f'Lost {records_lost_cnt} records')
+    logger.info(f'Read {packet_cnt} packets ({len(records_list)} records) '
+                f'in {timestamp_finish - timestamp_start} seconds')
+    logger.info(f'Estimated missing Air records: {missing}')
     fields = ['temperature', 'humidity', 'pressure', 'pm1p0', 'pm2p5', 'pm4p0', 'pm10p0', 'co2', 'voc', 'nox',
               'luminosity', 'sound_dba_inst', 'sound_dba_avg', 'sound_dba_peak', 'seq_num', 'flags']
     _save_history_csv(records_list, fields, store_raw, use_utc)
@@ -586,7 +601,10 @@ def read_hist_data_airq(ser, req, flag_multi, cur_time, time_start, store_raw=Fa
 
 def read_hist_data_env(ser, req, cur_time, time_start, store_raw=False, use_utc=False):
     req_type = 0x3A
-    write_cmd_read_hist(ser, req_type, False, cur_time, time_start)
+    # Some Tags omit the first sample after the requested start. Allow two
+    # five-minute periods for that sample and clock drift, then trim the CSV.
+    request_start = max(0, time_start - TAG_HISTORY_LOOKBACK_SECONDS)
+    write_cmd_read_hist(ser, req_type, False, cur_time, request_start)
     if not wait_cmd_response(ser, timeout=10):
         logger.error(f"Failed to read historical data for {req}")
         return False
@@ -621,7 +639,12 @@ def read_hist_data_env(ser, req, cur_time, time_start, store_raw=False, use_utc=
 
     timestamp_finish = time.monotonic()
     logger.info(f'Read {packet_cnt} packets in {timestamp_finish - timestamp_start} seconds')
-    _save_history_csv(records_dict.values(), ['temperature', 'humidity', 'pressure'], store_raw, use_utc)
+    records = records_dict.values()
+    if time_start > 0:
+        logger.info(f'Export Tag records from {time_start} to {cur_time} inclusive')
+        records = [record for record in records if time_start <= record.timestamp <= cur_time]
+    logger.info(f'Exporting {len(records)} Tag records')
+    _save_history_csv(records, ['temperature', 'humidity', 'pressure'], store_raw, use_utc)
     return True
 
 
