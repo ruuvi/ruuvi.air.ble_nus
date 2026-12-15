@@ -9,14 +9,17 @@
 # -----------------------------------------------------------------------------------
 
 import argparse
-import time
 import logging
 import sys
-import os
-import subprocess
-import re
+import time
 from datetime import datetime
-from enum import Enum
+from pathlib import Path
+from typing import Optional
+
+import ruuvi_ble_nus_uart as uart
+
+# Keep the reader module's original parser API available to callers.
+DataParser = uart.DataParser
 
 description = """
 This script is designed to download raw log records from RuuviAir.
@@ -31,69 +34,8 @@ python3 ruuvi_ble_nus_read_raw_log.py --port /dev/ttyACM5 --mac_addr E1:9D:F3:4F
 
 """
 
-requirements = ['pyserial']
+REQUIREMENTS_PATH = Path(__file__).with_name('requirements.txt')
 
-def check_environment():
-    def realpath(path):
-        """
-        Return the canonical path with a normalized case.
-
-        It is useful on Windows for comparison paths in a case-insensitive manner.
-        On Unix and Mac OS X it works as `os.path.realpath()` only.
-        """
-        return os.path.normcase(os.path.realpath(path))
-
-    if sys.version_info[0] < 3:
-        print("ERROR: Support for Python 2 is deprecated.")
-        sys.exit(1)
-    elif sys.version_info[0] == 3 and sys.version_info[1] < 8:
-        print("ERROR: Python 3 versions older than 3.8 are not supported.")
-        sys.exit(1)
-
-    from importlib.metadata import version as package_version, PackageNotFoundError
-
-    list_of_requirements = requirements
-    list_of_requirements_from_file = []
-    requirements_path = realpath(os.path.join(os.path.dirname(__file__), "requirements.txt"))
-    if os.path.isfile(requirements_path):
-        with open(requirements_path) as f:
-            for line in f:
-                line = line.strip()
-                if line == '':
-                    continue
-                if line.startswith('file://'):
-                    line = os.path.basename(line)
-                if line.startswith('-e') and '#egg=' in line:
-                    # version control URLs, take the egg= part at the end only
-                    line = re.search(r'#egg=(\S+)', line).group(1)
-                list_of_requirements_from_file.append(line)
-        diff1 = [item for item in requirements if item not in list_of_requirements_from_file]
-        if len(diff1) > 0:
-            print(f"WARNING: The following Python requirements are missing in the {requirements_path}: {diff1}")
-            sys.exit(1)
-        list_of_requirements = list_of_requirements_from_file
-
-    not_satisfied = []
-    for package in list_of_requirements:
-        try:
-            package_version(package)
-        except PackageNotFoundError:
-            not_satisfied.append(package)
-
-    if len(not_satisfied) > 0:
-        print(f'The following Python requirements are not satisfied: {not_satisfied}')
-        try:
-            cmd_with_args = ['pip', 'install']
-            cmd_with_args.extend(not_satisfied)
-            print('Install missing requirements:')
-            print(' '.join(cmd_with_args))
-            subprocess.check_call(cmd_with_args)
-        except subprocess.CalledProcessError as e:
-            error("'pip install' execution failed.")
-            sys.exit(e.returncode)
-
-check_environment()
-import serial
 
 parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
 
@@ -218,24 +160,13 @@ def parse_arguments():
 
     return arguments
 
-def wait_cmd_response(ser, timeout=3):
-    start_time = time.monotonic()
-    try:
-        while time.monotonic() - start_time < timeout:
-            line = ser.readline().decode('ascii', errors='ignore').strip()
-            if not line:
-                continue
-            logger.debug(f'Read from serial: {line}')
-            if line == "! OK":
-                return True
-            if line.startswith("! ERROR"):
-                return False
-        return False
-    except Exception as e:
-        logger.error(f'Error reading from serial port: {e}')
-        raise
+
+def wait_cmd_response(ser, timeout=3, *, keep_data=True):
+    return uart.wait_cmd_response(ser, timeout, logger.debug, keep_data=keep_data)
+
 
 def send_reboot_cmd_and_wait(ser):
+    uart.reset_parser(ser)
     reboot_timeout = 3
     start_time = time.monotonic()
     # logger.info("Send reboot cmd")
@@ -254,176 +185,28 @@ def send_reboot_cmd_and_wait(ser):
                 flag_rebooted = True
                 break
         if flag_rebooted:
-            flag_resp_ok = wait_cmd_response(ser)
+            flag_resp_ok = wait_cmd_response(ser, keep_data=False)
         return flag_resp_ok
     except Exception as e:
         logger.error(f'Error reading from serial port: {e}')
         raise
 
+
 def connect_device(ser, mac_addr):
-    logger.info(f'Connect to device with MAC address: {mac_addr}')
-    write_cmd(ser, f'c {mac_addr}\r\n')
-    if not wait_cmd_response(ser):
-        logger.error(f'Failed to connect to device with MAC address: {mac_addr}')
-        return False
-    logger.info(f'Connected to device with MAC address: {mac_addr}')
-    timeout = 4
-    start_time = time.monotonic()
-    flag_received_data = False
-    try:
-        while not flag_received_data and (time.monotonic() - start_time < timeout):
-            line = ser.readline().decode('ascii', errors='ignore').strip()
-            if not line:
-                continue
-            logger.debug(f'Read from serial: {line}')
-            flag_received_data = True
-    except Exception as e:
-        logger.error(f'Error reading from serial port: {e}')
-        raise
-    if not flag_received_data:
-        logger.error(f'Failed to receive any data from device')
-        return False
-    return True
+    return uart.connect_device(ser, mac_addr, logger, logger.debug)
+
 
 def disconnect_device(ser):
-    logger.info(f'Disconnect from device')
-    write_cmd(ser, f'd\r\n')
-    if not wait_cmd_response(ser):
-        logger.error(f'Failed to disconnect from device')
-        return False
-    logger.info(f'Disconnected from device')
-    return True
-
-class DataParser(object):
-    class ParsingState(Enum):
-        INITIAL = 0
-        WAITING_FOR_START = 1
-        WAITING_FOR_LEN = 2
-        WAITING_FOR_DATA = 3
-        WAITING_FOR_CHECKSUM = 4
-        WAITING_FOR_END_CR = 5
-        WAITING_FOR_END_LF = 6
-        DONE = 7
-
-    def __init__(self):
-        self.parsing_state: DataParser.ParsingState = self.ParsingState.WAITING_FOR_START
-        self.data: bytearray = bytearray()
-        self.data_len: int = 0
-
-    def handle_byte(self, byte):
-        logger.trace(f'DataParser: handle byte: {byte:02x}')
-        self.data.append(byte)
-        while not self._parse_data():
-            start_idx = self.data.find(b'$')
-            if start_idx > 0:
-                logger.error(f'DataParser: Drop first bytes: {self.data[0:start_idx].hex()}')
-                self.data = self.data[start_idx:]
-            else:
-                logger.error(f'DataParser: Drop first bytes: {self.data.hex()}')
-                self.data.clear()
-            self._set_state(self.ParsingState.INITIAL)
-        if self.parsing_state == self.ParsingState.DONE:
-            return True
-        return False
-
-    def handle_timeout(self):
-        if len(self.data) > 0:
-            logger.warning(f'DataParser: Timeout: Drop accumulated data: {self.data.hex()}')
-            self.data.clear()
-        self._set_state_initial()
-
-    def _set_state(self, state: ParsingState):
-        if self.parsing_state != state:
-            logger.trace(f'DataParser: {self.parsing_state} -> {state}')
-        self.parsing_state = state
-
-    def _set_state_initial(self):
-        if self.parsing_state != self.ParsingState.INITIAL:
-            logger.trace(f'DataParser: {self.parsing_state} -> INITIAL')
-        if len(self.data) > 0:
-            logger.warning(f'DataParser: Drop accumulated data: {self.data.hex()}')
-        self._set_state(self.ParsingState.WAITING_FOR_START)
-
-    def _parse_data(self) -> bool:
-        if self.parsing_state == self.ParsingState.INITIAL:
-            if len(self.data) == 0:
-                return True
-            self._set_state(self.ParsingState.WAITING_FOR_START)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_START:
-            if len(self.data) < 1:
-                return True
-            if self.data[0] != b'$'[0]:
-                return False
-            self._set_state(self.ParsingState.WAITING_FOR_LEN)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_LEN:
-            if len(self.data) < 2:
-                return True
-            self.data_len = self.data[1]
-            self._set_state(self.ParsingState.WAITING_FOR_DATA)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_DATA:
-            if len(self.data) < 2 + self.data_len:
-                logger.trace(f"DataParser: data len: {len(self.data)}, expected len: {2 + self.data_len}")
-                return True
-            logger.trace(f'DataParser: data len: {len(self.data)}')
-            self._set_state(self.ParsingState.WAITING_FOR_CHECKSUM)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_CHECKSUM:
-            if len(self.data) < 2 + self.data_len + 1:
-                return True
-            checksum = self.data[2 + self.data_len]
-            calculated_checksum = 0
-            for b in self.data[2 + self.data_len: 3 + self.data_len]:
-                calculated_checksum += b
-            calculated_checksum = calculated_checksum & 0xFF
-            if calculated_checksum != checksum:
-                return False
-            self._set_state(self.ParsingState.WAITING_FOR_END_CR)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_END_CR:
-            if len(self.data) < 2 + self.data_len + 2:
-                return True
-            if self.data[3 + self.data_len] != b'\r'[0]:
-                return False
-            self._set_state(self.ParsingState.WAITING_FOR_END_LF)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_END_LF:
-            if len(self.data) < 2 + self.data_len + 3:
-                return True
-            if self.data[4 + self.data_len] != b'\n'[0]:
-                return False
-            self._set_state(self.ParsingState.DONE)
-        return True
-
-    def get_received_data(self):
-        assert self.parsing_state == self.ParsingState.DONE
-        data = self.data[2:2 + self.data_len]
-        logger.debug(f'DataParser: Received data: {self.data.hex()}')
-        self.data.clear()
-        self._set_state_initial()
-        return data
+    return uart.disconnect_device(ser, logger, logger.debug)
 
 
-def wait_binary_data(ser, fd_raw=None, timeout=2) -> bytearray | None:
-    ser.timeout = 0.5
-    data_parser = DataParser()
-    buf = bytearray()
-    start_time = time.monotonic()
-    while (time.monotonic() - start_time) < timeout:
-        byte = ser.read(size=1)
-        if byte is None or len(byte) == 0:
-            data_parser.handle_timeout()
-            if fd_raw is not None and len(buf) > 0:
-                fd_raw.write(buf)
-                fd_raw.write(b'\n')
-            continue
-        buf.extend(byte)
-        if data_parser.handle_byte(byte[0]):
-            if fd_raw is not None:
-                fd_raw.write(buf)
-            return data_parser.get_received_data()
-    return None
+def wait_binary_data(ser, fd_raw=None, timeout=2) -> Optional[bytearray]:
+    return uart.wait_binary_data(ser, timeout, logger.logger, fd_raw, level=logging.DEBUG)
 
 
 def write_cmd(ser, cmd):
-    logger.debug(f'Write cmd to UART: {cmd.strip()}')
-    ser.write(cmd.encode('ascii'))
+    uart.write_cmd(ser, cmd, logger.debug)
+
 
 def read_raw_log(ser):
     logger.debug("Set binary mode")
@@ -440,7 +223,7 @@ def read_raw_log(ser):
             try:
                 while True:
                     data = wait_binary_data(ser, f_raw)
-                    if not data:
+                    if data is None:
                         logger.error("Timeout waiting for binary data")
                         return
                     try:
@@ -474,5 +257,12 @@ def main():
     pass
 
 
+def check_environment(requirements_path=REQUIREMENTS_PATH):
+    uart.check_environment(requirements_path, error)
+
+
 if __name__ == "__main__":
+    check_environment()
+    import serial
+
     main()

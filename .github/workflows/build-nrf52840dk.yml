@@ -213,5 +213,6 @@ jobs:
             ${{ env.FIRMWARE_PATH }}
             ${{ env.PROJECT_DIR }}/scripts/ruuvi_ble_nus_read_hist.py
             ${{ env.PROJECT_DIR }}/scripts/ruuvi_ble_nus_read_raw_log.py
+            ${{ env.PROJECT_DIR }}/scripts/ruuvi_ble_nus_uart.py
             ${{ env.PROJECT_DIR }}/scripts/requirements.txt
             ${{ env.PROJECT_DIR }}/README.md

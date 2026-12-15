@@ -9,16 +9,19 @@
 # -----------------------------------------------------------------------------------
 
 import argparse
-import time
+import csv
 import logging
 import sys
-import os
-import subprocess
-import re
+import time
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Dict
-import csv
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import ruuvi_ble_nus_uart as uart
+
+# Keep the reader module's original parser API available to callers.
+DataParser = uart.DataParser
 
 description = """
 This script is designed to download measurement history from Ruuvi sensors: RuuviTag and RuuviAir.
@@ -43,10 +46,12 @@ python3 ruuvi_ble_nus_read_hist.py --port /dev/ttyACM5 --mac_addr D0:EE:40:C1:60
 
 """
 
-requirements = ['pyserial']
+REQUIREMENTS_PATH = Path(__file__).with_name('requirements.txt')
 
 REQ_TYPE_AIRQ = 'airq'
 REQ_TYPE_ENV = 'env'
+AIR_HISTORY_INTERVAL_SECONDS = 300
+TAG_HISTORY_LOOKBACK_SECONDS = 600
 
 parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
 
@@ -69,8 +74,8 @@ class Logger:
 
         log_file_name = f'{cur_time_str}_read_hist.log'
         file_handler = logging.FileHandler(log_file_name)
-        # file_handler.setLevel(logging.DEBUG)
         file_handler.setLevel(logging.INFO)
+        file_handler.setFormatter(formatter)
 
         handler_out = logging.StreamHandler(sys.stdout)
         handler_out.setLevel(logging.INFO)
@@ -84,9 +89,6 @@ class Logger:
         self.logger.addHandler(handler_out)
         self.logger.addHandler(handler_err)
         self.logger.addHandler(file_handler)
-
-    def addHandler(self, handler):
-        self.logger.addHandler(handler)
 
     def debug(self, msg):
         self.logger.debug(msg)
@@ -163,187 +165,32 @@ def parse_arguments():
 
     return arguments
 
-def wait_cmd_response(ser, timeout=3):
-    start_time = time.monotonic()
-    try:
-        while time.monotonic() - start_time < timeout:
-            line = ser.readline().decode('ascii', errors='ignore').strip()
-            if not line:
-                continue
-            logger.info(f'Read from serial: {line}')
-            if line == "! OK":
-                return True
-            if line.startswith("! ERROR"):
-                return False
-        return False
-    except Exception as e:
-        logger.error(f'Error reading from serial port: {e}')
-        raise
+
+def wait_cmd_response(ser, timeout=3, *, keep_data=True):
+    return uart.wait_cmd_response(ser, timeout, logger.info, keep_data=keep_data)
+
 
 def connect_device(ser, mac_addr):
-    logger.info(f'Connect to device with MAC address: {mac_addr}')
-    write_cmd(ser, f'c {mac_addr}\r\n')
-    if not wait_cmd_response(ser):
-        logger.error(f'Failed to connect to device with MAC address: {mac_addr}')
-        return False
-    logger.info(f'Connected to device with MAC address: {mac_addr}')
-    timeout = 4
-    start_time = time.monotonic()
-    flag_received_data = False
-    try:
-        while not flag_received_data and (time.monotonic() - start_time < timeout):
-            line = ser.readline().decode('ascii', errors='ignore').strip()
-            if not line:
-                continue
-            logger.info(f'Read from serial: {line}')
-            flag_received_data = True
-    except Exception as e:
-        logger.error(f'Error reading from serial port: {e}')
-        raise
-    if not flag_received_data:
-        logger.error(f'Failed to receive any data from device')
-        return False
-    return True
+    return uart.connect_device(ser, mac_addr, logger, logger.info)
+
 
 def disconnect_device(ser, ignore_error=False):
-    logger.info(f'Disconnect from device')
-    write_cmd(ser, f'd\r\n')
-    if not wait_cmd_response(ser):
-        if not ignore_error:
-            logger.error(f'Failed to disconnect from device')
-        return False
-    logger.info(f'Disconnected from device')
-    return True
-
-class DataParser(object):
-    class ParsingState(Enum):
-        INITIAL = 0
-        WAITING_FOR_START = 1
-        WAITING_FOR_LEN = 2
-        WAITING_FOR_DATA = 3
-        WAITING_FOR_CHECKSUM = 4
-        WAITING_FOR_END_CR = 5
-        WAITING_FOR_END_LF = 6
-        DONE = 7
-
-    def __init__(self):
-        self.parsing_state: DataParser.ParsingState = self.ParsingState.WAITING_FOR_START
-        self.data: bytearray = bytearray()
-        self.data_len: int = 0
-
-    def handle_byte(self, byte):
-        logger.debug(f'DataParser: handle byte: {byte:02x}')
-        self.data.append(byte)
-        while not self._parse_data():
-            start_idx = self.data.find(b'$')
-            if start_idx > 0:
-                logger.debug(f'DataParser: Drop first bytes: {self.data[0:start_idx].hex()}')
-                self.data = self.data[start_idx:]
-            else:
-                logger.debug(f'DataParser: Drop first bytes: {self.data.hex()}')
-                self.data.clear()
-            self._set_state(self.ParsingState.INITIAL)
-        if self.parsing_state == self.ParsingState.DONE:
-            return True
-        return False
-
-    def handle_timeout(self):
-        logger.warning(f'DataParser: Timeout')
-        if len(self.data) > 0:
-            logger.warning(f'DataParser: Drop accumulated data: {self.data.hex()}')
-            self.data.clear()
-        self._set_state_initial()
-
-    def _set_state(self, state: ParsingState):
-        if self.parsing_state != state:
-            logger.debug(f'DataParser: {self.parsing_state} -> {state}')
-        self.parsing_state = state
-
-    def _set_state_initial(self):
-        if self.parsing_state != self.ParsingState.INITIAL:
-            logger.debug(f'DataParser: {self.parsing_state} -> INITIAL')
-        if len(self.data) > 0:
-            logger.warning(f'DataParser: Drop accumulated data: {self.data.hex()}')
-        self._set_state(self.ParsingState.WAITING_FOR_START)
-
-    def _parse_data(self) -> bool:
-        if self.parsing_state == self.ParsingState.INITIAL:
-            if len(self.data) == 0:
-                return True
-            self._set_state(self.ParsingState.WAITING_FOR_START)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_START:
-            if len(self.data) < 1:
-                return True
-            if self.data[0] != b'$'[0]:
-                return False
-            self._set_state(self.ParsingState.WAITING_FOR_LEN)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_LEN:
-            if len(self.data) < 2:
-                return True
-            self.data_len = self.data[1]
-            self._set_state(self.ParsingState.WAITING_FOR_DATA)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_DATA:
-            if len(self.data) < 2 + self.data_len:
-                logger.debug(f"DataParser: data len: {len(self.data)}, expected len: {2 + self.data_len}")
-                return True
-            logger.debug(f'DataParser: data len: {len(self.data)}')
-            self._set_state(self.ParsingState.WAITING_FOR_CHECKSUM)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_CHECKSUM:
-            if len(self.data) < 2 + self.data_len + 1:
-                return True
-            checksum = self.data[2 + self.data_len]
-            calculated_checksum = 0
-            for b in self.data[2 + self.data_len: 3 + self.data_len]:
-                calculated_checksum += b
-            calculated_checksum = calculated_checksum & 0xFF
-            if calculated_checksum != checksum:
-                return False
-            self._set_state(self.ParsingState.WAITING_FOR_END_CR)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_END_CR:
-            if len(self.data) < 2 + self.data_len + 2:
-                return True
-            if self.data[3 + self.data_len] != b'\r'[0]:
-                return False
-            self._set_state(self.ParsingState.WAITING_FOR_END_LF)
-        if self.parsing_state == self.ParsingState.WAITING_FOR_END_LF:
-            if len(self.data) < 2 + self.data_len + 3:
-                return True
-            if self.data[4 + self.data_len] != b'\n'[0]:
-                return False
-            self._set_state(self.ParsingState.DONE)
-        return True
-
-    def get_received_data(self):
-        assert self.parsing_state == self.ParsingState.DONE
-        data = self.data[2:2 + self.data_len]
-        logger.info(f'DataParser: Received data: {self.data.hex()}')
-        self.data.clear()
-        self._set_state_initial()
-        return data
+    return uart.disconnect_device(ser, logger, logger.info, ignore_error=ignore_error)
 
 
-def wait_binary_data(ser, timeout=10) -> bytearray | None:
-    ser.timeout = 0.5
-
-    data_parser = DataParser()
-
-    start_time = time.monotonic()
-    while (time.monotonic() - start_time) < timeout:
-        byte = ser.read(size=1)
-        if byte is None or len(byte) == 0:
-            data_parser.handle_timeout()
-            continue
-        if data_parser.handle_byte(byte[0]):
-            return data_parser.get_received_data()
-    return None
+def wait_binary_data(ser, timeout=10) -> Optional[bytearray]:
+    return uart.wait_binary_data(ser, timeout, logger.logger)
 
 
 class HistRecordAirQ(object):
+    LENGTH = 38
+    SEQ_NUM_UNAVAILABLE = 0xFFFFFF
+
     def __init__(self, data):
         data_hex = ' '.join([f'{x:02x}' for x in data])
         logger.info(f'HistRecordAirQ Data: {data_hex}')
-        if len(data) != 38:
-            raise ValueError(f"Invalid data length: {len(data)} != 38")
+        if len(data) != self.LENGTH:
+            raise ValueError(f"Invalid data length: {len(data)} != {self.LENGTH}")
         self.data = data
         self.timestamp = int.from_bytes(self.data[0:4], byteorder='big')
         self.data_fmt = int.from_bytes(self.data[4:5], byteorder='big')
@@ -383,7 +230,7 @@ class HistRecordAirQ(object):
         self.flags &= 0x07
 
     def csv_values(self, store_raw: bool):
-        def value(raw, invalid, *, scale=1, offset=0):
+        def value(raw: int, invalid: int, *, scale: float = 1, offset: int = 0):
             if store_raw:
                 return raw
             if raw == invalid:
@@ -408,7 +255,7 @@ class HistRecordAirQ(object):
             value(self.sound_dba_inst, 0x1FF, scale=0.2, offset=18),
             value(self.sound_dba_avg, 0x1FF, scale=0.2, offset=18),
             value(self.sound_dba_peak, 0x1FF, scale=0.2, offset=18),
-            value(self.seq_num, 0xFFFFFF),
+            value(self.seq_num, self.SEQ_NUM_UNAVAILABLE),
             self.flags,
         ]
 
@@ -520,7 +367,7 @@ class HistData(object):
 class HistDataAirq(HistData):
     def __init__(self, data):
         super().__init__(data)
-        self.records: list[HistRecordAirQ] = []
+        self.records: List[HistRecordAirQ] = []
         self.record_len = None
         self.num_records = None
         fmt = self.data[0]
@@ -528,15 +375,9 @@ class HistDataAirq(HistData):
             self.fmt = HistData.BinaryDataType.FMT_E1
             return
         if fmt != HistData.BinaryDataType.HIST_DATA.value[0]:
-            raise ValueError(f"Invalid format: {fmt:0x2x}")
+            raise ValueError(f"Invalid format: 0x{fmt:02x}")
         self.fmt = HistData.BinaryDataType.HIST_DATA
-        try:
-            self._parse_fmt_hist_data()
-        except ValueError as e:
-            logger.error(f'Error parsing binary data: {e}')
-            data_hex = [f'{x:02x} ' for x in self.data]
-            logger.error(f'Data: {data_hex}')
-            raise
+        self._parse_fmt_hist_data()
 
     def __str__(self):
         return f"type={self.dest}, num_records={self.num_records}"
@@ -546,24 +387,27 @@ class HistDataAirq(HistData):
             raise ValueError(f"Length {len(self.data)} of data is less than 5")
         dest = self.data[1]
         op = self.data[2]
-        if dest == HistData.BinaryDataDest.DEST_AIRQ.value[0]:
-            if op == HistData.BinaryDataOp.OP_WRITE.value[0]:
-                self.op = HistData.BinaryDataOp.OP_WRITE
-            elif op == HistData.BinaryDataOp.OP_MULTI_WRITE.value[0]:
-                self.op = HistData.BinaryDataOp.OP_MULTI_WRITE
-            else:
-                raise ValueError(f"Invalid operation: {op:0x2x}")
-            self.dest = HistData.BinaryDataDest.DEST_AIRQ
-            self.num_records = self.data[3]
-            self.record_len = self.data[4]
-            expected_packet_len = 5 + self.record_len * self.num_records
-            if len(self.data) != expected_packet_len:
-                raise ValueError(f"Invalid data length: {len(self.data)} != {expected_packet_len}")
-            for i in range(self.num_records):
-                self.records.append(
-                    HistRecordAirQ(self.data[5 + i * self.record_len: 5 + (i + 1) * self.record_len]))
+        if dest != HistData.BinaryDataDest.DEST_AIRQ.value[0]:
+            raise ValueError(f"Invalid destination: 0x{dest:02x}")
+        if op == HistData.BinaryDataOp.OP_WRITE.value[0]:
+            self.op = HistData.BinaryDataOp.OP_WRITE
+        elif op == HistData.BinaryDataOp.OP_MULTI_WRITE.value[0]:
+            self.op = HistData.BinaryDataOp.OP_MULTI_WRITE
         else:
-            raise ValueError(f"Invalid destination: {dest:0x2x}")
+            raise ValueError(f"Invalid operation: 0x{op:02x}")
+        self.dest = HistData.BinaryDataDest.DEST_AIRQ
+        self.num_records = self.data[3]
+        self.record_len = self.data[4]
+        if self.record_len != HistRecordAirQ.LENGTH:
+            raise ValueError(f"Invalid Air record length: {self.record_len}")
+        if self.op == HistData.BinaryDataOp.OP_WRITE and self.num_records > 1:
+            raise ValueError(f"Invalid single-write record count: {self.num_records}")
+        expected_packet_len = 5 + self.record_len * self.num_records
+        if len(self.data) != expected_packet_len:
+            raise ValueError(f"Invalid data length: {len(self.data)} != {expected_packet_len}")
+        for i in range(self.num_records):
+            self.records.append(
+                HistRecordAirQ(self.data[5 + i * self.record_len: 5 + (i + 1) * self.record_len]))
 
 
 class HistDataEnvRecord(object):
@@ -594,29 +438,37 @@ class HistDataEnvRecord(object):
             return None
         return self.raw_pressure / 1.0
 
+    def add_measurement(self, measurement):
+        if isinstance(measurement, HistRecordEnvTemp):
+            self.raw_temperature = measurement.raw_value
+        elif isinstance(measurement, HistRecordEnvHumid):
+            self.raw_humidity = measurement.raw_value
+        elif isinstance(measurement, HistRecordEnvPressure):
+            self.raw_pressure = measurement.raw_value
+
+    def csv_values(self, store_raw: bool):
+        if store_raw:
+            return [self.raw_temperature, self.raw_humidity, self.raw_pressure]
+        return [self.get_temperature(), self.get_humidity(), self.get_pressure()]
+
 
 class HistDataEnv(HistData):
     def __init__(self, data):
         super().__init__(data)
-        self.record: HistRecordEnv | None = None
+        self.record: Optional[HistRecordEnv] = None
         fmt = self.data[0]
         if fmt == HistData.BinaryDataType.FMT_05.value[0]:
             self.fmt = HistData.BinaryDataType.FMT_05
             return
         if fmt != HistData.BinaryDataType.HIST_DATA.value[0]:
-            raise ValueError(f"Invalid format: {fmt:0x2x}")
+            raise ValueError(f"Invalid format: 0x{fmt:02x}")
         self.fmt = HistData.BinaryDataType.HIST_DATA
-        try:
-            self._parse_fmt_hist_data()
-        except ValueError as e:
-            logger.error(f'Error parsing binary data: {e}')
-            data_hex = [f'{x:02x} ' for x in self.data]
-            logger.error(f'Data: {data_hex}')
+        self.record = self._parse_fmt_hist_data()
 
     def __str__(self):
         return f"type={self.dest}, record={self.record}"
 
-    def _parse_fmt_hist_data(self):
+    def _parse_fmt_hist_data(self) -> HistRecordEnv:
         if len(self.data) != 11:
             raise ValueError(f"Length {len(self.data)} of data is not equal to 11")
         dest = self.data[1]
@@ -624,27 +476,32 @@ class HistDataEnv(HistData):
         if op == HistData.BinaryDataOp.OP_WRITE.value[0]:
             self.op = HistData.BinaryDataOp.OP_WRITE
         else:
-            raise ValueError(f"Invalid operation: {op:0x2x}")
+            raise ValueError(f"Invalid operation: 0x{op:02x}")
 
         if dest == HistData.BinaryDataDest.DEST_TEMPERATURE.value[0]:
             self.dest = HistData.BinaryDataDest.DEST_TEMPERATURE
-            self.record = HistRecordEnvTemp(self.data[3:11])
+            record = HistRecordEnvTemp(self.data[3:11])
         elif dest == HistData.BinaryDataDest.DEST_HUMIDITY.value[0]:
             self.dest = HistData.BinaryDataDest.DEST_HUMIDITY
-            self.record = HistRecordEnvHumid(self.data[3:11])
+            record = HistRecordEnvHumid(self.data[3:11])
         elif dest == HistData.BinaryDataDest.DEST_PRESSURE.value[0]:
             self.dest = HistData.BinaryDataDest.DEST_PRESSURE
-            self.record = HistRecordEnvPressure(self.data[3:11])
+            record = HistRecordEnvPressure(self.data[3:11])
         elif dest == HistData.BinaryDataDest.DEST_RUUVI_TAG_ENVIRONMENTAL.value[0]:
+            if self.data[3:] != b'\xff' * 8:
+                raise ValueError("Invalid environmental end marker")
             self.dest = HistData.BinaryDataDest.DEST_RUUVI_TAG_ENVIRONMENTAL
-            self.record = HistRecordEnv(self.data[3:11])
+            return HistRecordEnv(self.data[3:11])
         else:
-            raise ValueError(f"Invalid destination: {dest:0x2x}")
+            raise ValueError(f"Invalid destination: 0x{dest:02x}")
+        if record.timestamp == 0xFFFFFFFF:
+            raise ValueError("Invalid measurement timestamp")
+        return record
 
 
 def write_cmd(ser, cmd):
-    logger.info(f'Write cmd to UART: {cmd.strip()}')
-    ser.write(cmd.encode('ascii'))
+    uart.write_cmd(ser, cmd, logger.info)
+
 
 def write_cmd_read_hist(ser, req_type, flag_multi, cur_time, time_start):
     cmd = f'w {req_type:02x} 00 {(0x21 if flag_multi else 0x11):02x} '
@@ -654,132 +511,150 @@ def write_cmd_read_hist(ser, req_type, flag_multi, cur_time, time_start):
     write_cmd(ser, cmd)
 
 
+def _save_history_csv(records, fields, store_raw, use_utc):
+    csv_file_name = f'{cur_time_str}_hist.csv'
+    logger.info(f'Save data to CSV file: {csv_file_name}')
+    tz = timezone.utc if use_utc else None
+    with open(csv_file_name, 'w', newline='') as output:
+        writer = csv.writer(output)
+        writer.writerow(['unix_time', 'local_time', *fields])
+        for record in records:
+            dt = datetime.fromtimestamp(record.timestamp, tz)
+            writer.writerow([record.timestamp, dt, *record.csv_values(store_raw)])
+
+
+def _decode_air_history(data, expected_op):
+    try:
+        packet = HistDataAirq(data)
+    except ValueError as exc:
+        logger.warning(f'Skipping malformed Air packet: {exc}, data={data.hex()}')
+        return None
+    if packet.fmt != HistData.BinaryDataType.HIST_DATA:
+        logger.info(f'Skip record, fmt={packet.fmt}')
+        return None
+    if packet.op != expected_op:
+        logger.warning(f'Skipping unexpected Air operation: {packet.op}')
+        return None
+    return packet
+
+
+def _estimate_missing_air_records(previous: HistRecordAirQ, current: HistRecordAirQ) -> int:
+    elapsed = current.timestamp - previous.timestamp
+    if elapsed <= 0:
+        logger.warning(f'Non-increasing Air timestamps: {previous.timestamp} then {current.timestamp}')
+        return 0
+    if current.seq_num < previous.seq_num < HistRecordAirQ.SEQ_NUM_UNAVAILABLE:
+        logger.info(f'Air sequence number decreased from {previous.seq_num} to {current.seq_num} '
+                    f'after {elapsed} s at timestamp {current.timestamp}')
+
+    # The sampling clock drifts by a few seconds per record. Round each
+    # adjacent interval separately so drift cannot accumulate across a batch.
+    interval = AIR_HISTORY_INTERVAL_SECONDS
+    missing = max(0, (elapsed + interval // 2) // interval - 1)
+    if missing:
+        logger.warning(f'Air history gap, expected time {previous.timestamp + interval}, '
+                       f'actual time {current.timestamp}, estimated missing records: {missing}')
+    return missing
+
+
 def read_hist_data_airq(ser, req, flag_multi, cur_time, time_start, store_raw=False, use_utc=False):
     req_type = 0x3B
+    expected_op = HistData.BinaryDataOp.OP_MULTI_WRITE if flag_multi else HistData.BinaryDataOp.OP_WRITE
     write_cmd_read_hist(ser, req_type, flag_multi, cur_time, time_start)
     if not wait_cmd_response(ser, timeout=5):
-        logger.error("Failed to read historical data")
+        logger.error(f"Failed to read historical data for {req}")
         return False
 
     packet_cnt = 0
-    record_cnt = 0
-    records_lost_cnt = 0
+    missing = 0
     timestamp_start = time.monotonic()
-    expected_timestamp = None
-    records_list: list[HistRecordAirQ] = []
+    records_list: List[HistRecordAirQ] = []
     while True:
         data = wait_binary_data(ser)
-        if not data:
+        if data is None:
             logger.error("Timeout waiting for binary data")
             return False
         packet_cnt += 1
         logger.debug(f'Read binary data: {data.hex()}')
-        hist_data = HistDataAirq(data)
-        if hist_data.fmt != HistData.BinaryDataType.HIST_DATA:
-            logger.info(f'Skip record, fmt={hist_data.fmt}')
+        hist_data = _decode_air_history(data, expected_op)
+        if hist_data is None:
             continue
         logger.info(f'hist_data: {hist_data}')
-        if hist_data.num_records is None:
-            return False
         if hist_data.num_records == 0:
             logger.info(f'End of history')
             break
-        records_list.extend(hist_data.records)
-        record_cnt += len(hist_data.records)
-        first_record_timestamp = hist_data.records[0].timestamp
-        if expected_timestamp is None:
-            expected_timestamp = first_record_timestamp
-        else:
-            if abs(expected_timestamp - first_record_timestamp) > 5:
-                lost_cnt = (first_record_timestamp - expected_timestamp) / 300
-                records_lost_cnt += lost_cnt
-                logger.warning(f'Lost records, expected time {expected_timestamp}, actual time {first_record_timestamp}, lost {lost_cnt} records')
-        expected_timestamp = first_record_timestamp + 300 * hist_data.num_records
         for record in hist_data.records:
+            if records_list:
+                missing += _estimate_missing_air_records(records_list[-1], record)
+            records_list.append(record)
             logger.debug(f'Record: {record.hex()}')
             logger.debug(f'Record: {record}')
     timestamp_finish = time.monotonic()
-    logger.info(f'Read {packet_cnt} packets ({record_cnt} records) in {timestamp_finish - timestamp_start} seconds')
-    logger.info(f'Lost {records_lost_cnt} records')
-    csv_list = [["unix_time", "local_time", "temperature", "humidity", "pressure", "pm1p0", "pm2p5", "pm4p0", "pm10p0", "co2", "voc", "nox", "luminosity", "sound_dba_inst", "sound_dba_avg", "sound_dba_peak", "seq_num", "flags"]]
-    for record in records_list:
-        if use_utc:
-            dt = datetime.fromtimestamp(record.timestamp, timezone.utc)
-        else:
-            dt = datetime.fromtimestamp(record.timestamp)
-        csv_list.append([record.timestamp, dt, *record.csv_values(store_raw)])
-    csv_file_name = f'{cur_time_str}_hist.csv'
-    logger.info(f'Save data to CSV file: {csv_file_name}')
-    with open(csv_file_name, 'w', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerows(csv_list)
+    logger.info(f'Read {packet_cnt} packets ({len(records_list)} records) '
+                f'in {timestamp_finish - timestamp_start} seconds')
+    logger.info(f'Estimated missing Air records: {missing}')
+    fields = ['temperature', 'humidity', 'pressure', 'pm1p0', 'pm2p5', 'pm4p0', 'pm10p0', 'co2', 'voc', 'nox',
+              'luminosity', 'sound_dba_inst', 'sound_dba_avg', 'sound_dba_peak', 'seq_num', 'flags']
+    _save_history_csv(records_list, fields, store_raw, use_utc)
     return True
 
-def read_hist_data_env(ser, req, cur_time, time_start, store_raw=False, use_utc=False):
+
+def read_hist_data_env(ser, req, cur_time, time_start: Optional[int], store_raw=False, use_utc=False):
     req_type = 0x3A
-    write_cmd_read_hist(ser, req_type, False, cur_time, time_start)
+    # Some Tags omit the first sample after the requested start. Allow two
+    # five-minute periods for that sample and clock drift, then trim the CSV.
+    request_start = max(0, (time_start or 0) - TAG_HISTORY_LOOKBACK_SECONDS)
+    write_cmd_read_hist(ser, req_type, False, cur_time, request_start)
     if not wait_cmd_response(ser, timeout=10):
-        logger.error("Failed to read historical data")
+        logger.error(f"Failed to read historical data for {req}")
         return False
     packet_cnt = 0
     timestamp_start = time.monotonic()
     records_dict: Dict[int, HistDataEnvRecord] = {}
-    records_list: list[HistDataEnvRecord] = []
     while True:
         data = wait_binary_data(ser)
-        if not data:
+        if data is None:
             logger.error("Timeout waiting for binary data")
             return False
         packet_cnt += 1
         logger.debug(f'Read binary data: {data.hex()}')
-        hist_data = HistDataEnv(data)
-        if hist_data.fmt != HistData.BinaryDataType.HIST_DATA:
+        try:
+            hist_data = HistDataEnv(data)
+        except ValueError as e:
+            logger.warning(f'Skipping malformed environmental packet: {e}, data={data.hex()}')
+            continue
+        measurement = hist_data.record
+        if measurement is None:
             logger.info(f'Skip record, fmt={hist_data.fmt}')
             continue
         logger.info(f'hist_data: {hist_data}')
-        if hist_data.record.timestamp == 0xffffffff:
+        if hist_data.dest == HistData.BinaryDataDest.DEST_RUUVI_TAG_ENVIRONMENTAL:
             logger.info(f'End of history')
             break
-        logger.debug(f'Record: {hist_data.record.hex()}')
-        logger.debug(f'Record: {hist_data.record}')
-        if hist_data.record.timestamp in records_dict:
-            record = records_dict[hist_data.record.timestamp]
-        else:
-            record = HistDataEnvRecord(hist_data.record.timestamp)
-            records_dict[hist_data.record.timestamp] = record
-            records_list.append(record)
-        if isinstance(hist_data.record, HistRecordEnvTemp):
-            record.raw_temperature = hist_data.record.raw_value
-        elif isinstance(hist_data.record, HistRecordEnvHumid):
-            record.raw_humidity = hist_data.record.raw_value
-        elif isinstance(hist_data.record, HistRecordEnvPressure):
-            record.raw_pressure = hist_data.record.raw_value
-        else:
-            raise ValueError(f"Invalid record type: {hist_data.record}")
+        logger.debug(f'Record: {measurement.hex()}')
+        logger.debug(f'Record: {measurement}')
+        if measurement.timestamp not in records_dict:
+            records_dict[measurement.timestamp] = HistDataEnvRecord(measurement.timestamp)
+        records_dict[measurement.timestamp].add_measurement(measurement)
 
     timestamp_finish = time.monotonic()
     logger.info(f'Read {packet_cnt} packets in {timestamp_finish - timestamp_start} seconds')
-    csv_list = [["unix_time", "local_time", "temperature", "humidity", "pressure"]]
-    for record in records_list:
-        if use_utc:
-            dt = datetime.fromtimestamp(record.timestamp, timezone.utc)
-        else:
-            dt = datetime.fromtimestamp(record.timestamp)
-        if store_raw:
-            csv_list.append([record.timestamp, dt, record.raw_temperature, record.raw_humidity, record.raw_pressure])
-        else:
-            csv_list.append([record.timestamp, dt, record.get_temperature(), record.get_humidity(), record.get_pressure()])
-    csv_file_name = f'{cur_time_str}_hist.csv'
-    logger.info(f'Save data to CSV file: {csv_file_name}')
-    with open(csv_file_name, 'w', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerows(csv_list)
+    # Tags can send blocks out of order. Sort after merging all measurements
+    # so the count and CSV use the same chronological list.
+    timestamps = sorted(records_dict)
+    if time_start is not None:
+        logger.info(f'Export Tag records from {time_start} to {cur_time} inclusive')
+        timestamps = [ts for ts in timestamps if time_start <= ts <= cur_time]
+    records = [records_dict[ts] for ts in timestamps]
+    logger.info(f'Exporting {len(records)} Tag records')
+    _save_history_csv(records, ['temperature', 'humidity', 'pressure'], store_raw, use_utc)
     return True
+
 
 def read_hist_data(ser, req, flag_multi, cur_time, time_interval, store_raw=False, use_utc=False):
     logger.info("Set binary mode")
     write_cmd(ser, 'b\r\n')
-    if not wait_cmd_response(ser, timeout=3):
+    if not wait_cmd_response(ser, timeout=3, keep_data=False):
         logger.error("Failed to read historical data")
         return False
 
@@ -787,13 +662,12 @@ def read_hist_data(ser, req, flag_multi, cur_time, time_interval, store_raw=Fals
 
     if cur_time is None:
         cur_time = int(time.time())
-    if time_interval is None:
-        time_start = 0
-    else:
-        time_start = cur_time - time_interval
+    # Only an omitted interval requests full history. A bounded window may
+    # start at the Unix epoch, which is also encoded as zero on the wire.
+    time_start = None if time_interval is None else max(0, cur_time - time_interval)
 
     if req == REQ_TYPE_AIRQ:
-        return read_hist_data_airq(ser, req, flag_multi, cur_time, time_start, store_raw, use_utc)
+        return read_hist_data_airq(ser, req, flag_multi, cur_time, time_start or 0, store_raw, use_utc)
     elif req == REQ_TYPE_ENV:
         if flag_multi:
             raise ValueError(f"Multi-mode is not supported for request type: {req}")
@@ -809,78 +683,22 @@ def main():
 
     with serial.Serial(args.port, baudrate=115200, timeout=1) as ser:
         disconnect_device(ser, ignore_error=True)
-        ser.reset_input_buffer()
-        if connect_device(ser, args.mac_addr):
-            try:
-                read_hist_data(ser, args.req, args.multi, args.cur_time, args.time_interval, args.raw, args.utc)
-            finally:
-                disconnect_device(ser)
-    pass
-
-
-def realpath(path):
-    """
-    Return the canonical path with normalized case.
-
-    It is useful on Windows for comparison paths in case-insensitive manner.
-    On Unix and Mac OS X it works as `os.path.realpath()` only.
-    """
-    return os.path.normcase(os.path.realpath(path))
-
-
-def check_environment():
-    if sys.version_info[0] < 3:
-        print("ERROR: Support for Python 2 is deprecated.")
-        sys.exit(1)
-    elif sys.version_info[0] == 3 and sys.version_info[1] < 8:
-        print("ERROR: Python 3 versions older than 3.8 are not supported.")
-        sys.exit(1)
-
-    from importlib.metadata import version as package_version, PackageNotFoundError
-
-    list_of_requirements = requirements
-    list_of_requirements_from_file = []
-    requirements_path = realpath(os.path.join(os.path.dirname(__file__), "requirements.txt"))
-    if os.path.isfile(requirements_path):
-        with open(requirements_path) as f:
-            for line in f:
-                line = line.strip()
-                if line == '':
-                    continue
-                if line.startswith('file://'):
-                    line = os.path.basename(line)
-                if line.startswith('-e') and '#egg=' in line:
-                    # version control URLs, take the egg= part at the end only
-                    line = re.search(r'#egg=(\S+)', line).group(1)
-                list_of_requirements_from_file.append(line)
-        diff1 = [item for item in requirements if item not in list_of_requirements_from_file]
-        if len(diff1) > 0:
-            print(f"WARNING: The following Python requirements are missing in the {requirements_path}: {diff1}")
-            sys.exit(1)
-        list_of_requirements = list_of_requirements_from_file
-
-    not_satisfied = []
-    for package in list_of_requirements:
+        uart.reset_input_buffer(ser)
+        if not connect_device(ser, args.mac_addr):
+            return 1
         try:
-            package_version(package)
-        except PackageNotFoundError:
-            not_satisfied.append(package)
+            exported = read_hist_data(ser, args.req, args.multi, args.cur_time, args.time_interval, args.raw, args.utc)
+        finally:
+            disconnect_device(ser)
+        return 0 if exported else 1
 
-    if len(not_satisfied) > 0:
-        print(f'The following Python requirements are not satisfied: {not_satisfied}')
-        try:
-            cmd_with_args = ['pip', 'install']
-            cmd_with_args.extend(not_satisfied)
-            print('Install missing requirements:')
-            print(' '.join(cmd_with_args))
-            subprocess.check_call(cmd_with_args)
-        except subprocess.CalledProcessError as e:
-            error("'pip install' execution failed.")
-            sys.exit(e.returncode)
+
+def check_environment(requirements_path=REQUIREMENTS_PATH):
+    uart.check_environment(requirements_path, error)
 
 
 if __name__ == "__main__":
     check_environment()
     import serial
 
-    main()
+    sys.exit(main())
